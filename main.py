@@ -11,6 +11,7 @@ from input.piano_input import PianoInput
 from input.harp_input import HarpInput
 from audio.piano_player import PianoPlayer
 import numpy as np
+from recordings.music_recorder import MusicRecorder
 
 WINDOW = "Virtual Instrument"
 
@@ -115,6 +116,37 @@ def draw_exit_button(frame):
 
     return (x1, y1, x2, y2)
 
+def draw_record_button(frame, is_recording):
+    """EXIT 버튼 아래에 녹음 버튼 표시"""
+
+    h, w, _ = frame.shape
+
+    # 버튼 중심과 반지름
+    cx = w - 50
+    cy = 100
+    radius = 20
+
+    # 녹음 중이면 진한 빨간색
+    color = (0, 0, 180) if is_recording else (0, 0, 255)
+
+    cv2.circle(frame, (cx, cy), radius, color, -1)
+    cv2.circle(frame, (cx, cy), radius, (255, 255, 255), 2)
+
+    if is_recording:
+        cv2.putText(
+            frame, "REC",
+            (cx - 20, cy + 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5, (0, 0, 255), 2
+        )
+
+    return (
+        cx - radius,
+        cy - radius,
+        cx + radius,
+        cy + radius
+    )
+
 
 def main():
 
@@ -150,12 +182,16 @@ def main():
     engine = HummingEngine(player=player, min_sec=0, max_sec=15, note_range=note_range)
     print("[DEBUG] Engine에 연결된 플레이어:", type(engine.player).__name__)
     editor = NoteEditor(engine)
+    music_recorder = MusicRecorder()
+    recorded_result = None
+    record_button_bounds = (0, 0, 0, 0)
     view = HummingView(
         engine,
         on_add_pick=editor.begin_pick,
         on_delete=editor.delete,
         on_undo=editor.undo,
     )
+    
 
     exit_button_bounds = (0, 0, 0, 0)
     cv2.namedWindow(WINDOW)
@@ -164,16 +200,40 @@ def main():
     exit_clicked = False
 
     def on_mouse(event, x, y, flags, param):
-        nonlocal exit_clicked
+        nonlocal exit_clicked, recorded_result
 
         view._on_mouse(event, x, y, flags, param)
         instrument.handle_mouse(event, x, y, flags, param)
 
         if event == cv2.EVENT_LBUTTONDOWN:
+            # EXIT 버튼
             x1, y1, x2, y2 = exit_button_bounds
 
             if x1 <= x <= x2 and y1 <= y <= y2:
                 exit_clicked = True
+                return
+
+            # 녹음 버튼
+            x1, y1, x2, y2 = record_button_bounds
+
+            if x1 <= x <= x2 and y1 <= y <= y2:
+                if music_recorder.is_recording:
+                    # 녹음 종료
+                    recorded_result = music_recorder.stop()
+                    print("\n===== 녹음 종료 =====")
+                    print("녹음된 음표 수:", len(recorded_result.notes))
+                    print("전체 길이:", recorded_result.duration_ms, "ms")
+
+                    for note in recorded_result.notes:
+                        print(
+                            f"MIDI: {note.midi}, "
+                            f"시작: {note.start_ms}ms, "
+                            f"길이: {note.duration_ms}ms"
+                        )
+                else:
+                    # 새 녹음 시작
+                    music_recorder.start()
+                    print("녹음시작")
 
     cv2.setMouseCallback(WINDOW, on_mouse)
 
@@ -206,7 +266,14 @@ def main():
                     piano.highlight_notes(pressed_notes)
 
                 for m in pressed_notes:
+                    # 기존 소리 재생
                     player.play_note(m)
+
+                    # 녹음 중이면 음표 기록
+                    if music_recorder.is_recording:
+                        music_recorder.record(m)
+
+
 
                 # ---- 허밍 재생 시 자동 슬라이드 + 보라색 하이라이트 ----
                 piano.follow_humming_note(midi, upcoming)
@@ -219,8 +286,15 @@ def main():
                 # ---- 하프 자유 연주: 손끝(새끼 제외)이 현을 가로지르면 튕김 ----
                 harp.update_side(body["center_x"] if body else None)   # 사용자 상체 반대쪽에 배치
                 for ev in harp_input.update(hand_data, harp, frame_w):
-                    player.play_note(ev.midi)                 # 하프 플레이어 완성 전까지 임시
+                        # 기존 소리 재생
+                        player.play_note(ev.midi)
 
+                        # 녹음 중이면 음표 기록
+                        if music_recorder.is_recording:
+                            music_recorder.record(
+                                ev.midi,
+                                ev.timestamp
+                            )
                 # ---- 허밍 재생 시 하이라이트 (12현이 전부 보이므로 슬라이드 없음) ----
                 harp.highlight_humming_note(midi)
 
@@ -231,6 +305,10 @@ def main():
             view.draw(frame)
             editor.draw(frame, view)
             exit_button_bounds = draw_exit_button(frame)
+            record_button_bounds = draw_record_button(
+                frame,
+                music_recorder.is_recording
+            )
             cv2.imshow(WINDOW, frame)
             
 
