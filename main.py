@@ -12,6 +12,7 @@ from input.harp_input import HarpInput
 from audio.piano_player import PianoPlayer
 import numpy as np
 from recordings.music_recorder import MusicRecorder
+from recordings.recording_view import RecordingView
 
 WINDOW = "Virtual Instrument"
 
@@ -148,6 +149,7 @@ def draw_record_button(frame, is_recording):
     )
 
 
+
 def main():
 
     # 악기 선택
@@ -183,6 +185,7 @@ def main():
     print("[DEBUG] Engine에 연결된 플레이어:", type(engine.player).__name__)
     editor = NoteEditor(engine)
     music_recorder = MusicRecorder()
+    recording_view = RecordingView()
     recorded_result = None
     record_button_bounds = (0, 0, 0, 0)
     view = HummingView(
@@ -248,14 +251,47 @@ def main():
             hand_data = tracker.process(frame)
             frame_w = frame.shape[1]
 
-            # 지금 허밍이 재생 중이면 그 음(과 다음 음들)을 구한다
+            # 현재 재생 중인 음과 다음 음들을 구한다
             playing_index = engine.playing_index()
-            if playing_index is not None:
-                notes = engine.notes
-                midi = notes[playing_index].final_midi
-                upcoming = [n.final_midi for n in notes[playing_index + 1: playing_index + 7]]
+            notes = engine.notes
+
+            # 기본값
+            midi, upcoming = None, []
+
+            # ---- 자유 연주 녹음 재생 중인지 확인 ----
+            if player.is_playing() or player.is_paused():
+
+                playing_index = player.current_index()
+                notes = music_recorder.notes
+
+                if (
+                    playing_index is not None
+                    and 0 <= playing_index < len(notes)
+                ):
+                    midi = notes[playing_index].midi
+                    upcoming = [
+                        n.midi
+                        for n in notes[playing_index + 1: playing_index + 7]
+                    ]
+                else:
+                    midi, upcoming = None, []
+
+            # ---- 허밍 재생 중인 경우 ----
             else:
-                midi, upcoming = None, []
+                playing_index = engine.playing_index()
+                notes = engine.notes
+
+                if (
+                    playing_index is not None
+                    and 0 <= playing_index < len(notes)
+                ):
+                    midi = notes[playing_index].final_midi
+                    upcoming = [
+                        n.final_midi
+                        for n in notes[playing_index + 1: playing_index + 7]
+                    ]
+                else:
+                    midi, upcoming = None, []
 
             if selected_instrument == "piano":
 
@@ -309,6 +345,11 @@ def main():
                 frame,
                 music_recorder.is_recording
             )
+            recording_view.draw(
+                frame,
+                music_recorder,
+                player
+            )
             cv2.imshow(WINDOW, frame)
             
 
@@ -347,7 +388,15 @@ def main():
 
             # ---- 허밍 재생·초기화·저장 ----
             elif key == ord(" "):
-                engine.toggle_play()
+                if music_recorder.notes and not music_recorder.is_recording:
+                    if player.is_playing():
+                        player.pause()
+                    elif player.is_paused():
+                        player.resume()
+                    else:
+                        player.play_sequence(music_recorder.notes)
+                else:
+                    engine.toggle_play()
             elif key in (ord("r"), ord("R")):
                 engine.reset()
                 editor.undo_stack.clear()

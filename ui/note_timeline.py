@@ -157,6 +157,7 @@ class NoteTimeline:
    
     def draw(self, frame, notes, playing=None, mouse=(0, 0),
              dragging=False, hover=None):
+
         self.notes = notes
         self.playing = playing
         self.mouse = mouse
@@ -174,14 +175,18 @@ class NoteTimeline:
             self.scroll_offset = 0.0
             self.max_scroll = 0.0
             return
+
         
         h, w = frame.shape[:2]
 
         # 1. 타임라인 표시 영역 계산
         self._prepare_layout(w)
-
-        # 2. 재생 중인 음표 따라가기
-        self._follow_playing_note()
+        
+        # 2. 타임라인 자동 스크롤
+        if playing is not None:
+            self._follow_playing_note()
+        elif notes:
+            self._follow_latest_note()
 
         # 3. 화면에 표시할 음표 위치 계산
         self._calculate_visible_notes()
@@ -282,6 +287,35 @@ class NoteTimeline:
         ) * smooth_speed
 
         # 아주 작은 오차 제거
+        if abs(target_scroll - self.scroll_offset) < 0.5:
+            self.scroll_offset = target_scroll
+
+    def _follow_latest_note(self):
+        if not self.notes:
+            return
+
+        current_note = self.notes[-1]
+
+        note_center = (
+            current_note.start_ms * self.pixels_per_ms
+            + self._calc_note_width(current_note.duration_ms) / 2
+        )
+
+        target_scroll = (
+            note_center - self._viewport_width * 0.55
+        )
+
+        target_scroll = max(
+            0.0,
+            min(target_scroll, self.max_scroll)
+        )
+
+        smooth_speed = 0.18
+
+        self.scroll_offset += (
+            target_scroll - self.scroll_offset
+        ) * smooth_speed
+
         if abs(target_scroll - self.scroll_offset) < 0.5:
             self.scroll_offset = target_scroll
 
