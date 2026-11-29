@@ -9,6 +9,7 @@ import cv2
 
 from .engine import HummingEngine, RECORDING, READY
 from .model import midi_to_name
+from ui.note_timeline import NoteTimeline
 
 
 Rect = Tuple[int, int, int, int]
@@ -37,12 +38,17 @@ class HummingView:
         on_text_input: Optional[Callable[[str], None]] = None,
         on_delete: Optional[Callable[[int], None]] = None,
         on_undo: Optional[Callable[[], None]] = None,
+        music_recorder=None,
     ):
         self.engine = engine
         self.on_add_pick = on_add_pick
         self.on_text_input = on_text_input
         self.on_delete = on_delete
         self.on_undo = on_undo
+        self.music_recorder = music_recorder
+
+        # 공통 음표 타임라인
+        self.timeline = NoteTimeline()
 
         self.mouse = (-1, -1)
 
@@ -74,16 +80,16 @@ class HummingView:
         self.left_arrow_rect: Rect = (0, 0, 0, 0)
         self.right_arrow_rect: Rect = (0, 0, 0, 0)
 
-        self.box_w = 56
-        self.box_h = 40
-        self.strip_y = 24
+        self.box_w = self.timeline.box_w
+        self.box_h = self.timeline.box_h
+        self.strip_y = self.timeline.strip_y
 
         # 1ms당 화면 픽셀 수
         # 1000ms 음표는 약 200px
-        self.pixels_per_ms = 0.20
+        self.pixels_per_ms = self.timeline.pixels_per_ms
 
         # 짧은 음표도 클릭할 수 있도록 최소 너비 지정
-        self.min_box_w = 24
+        self.min_box_w = self.timeline.min_box_w
 
         # 실제 픽셀 단위 가로 스크롤
         self.scroll_offset = 0.0
@@ -349,15 +355,9 @@ class HummingView:
     # --------------------------------------------------
 
     def _calc_note_width(self, duration_ms: int) -> int:
-        """
-        음표 길이에 비례해 너비 계산.
-        긴 음표에 최대 너비 제한을 두지 않는다.
-        """
-        scaled = int(
-            round(duration_ms * self.pixels_per_ms)
-        )
+        """공통 타임라인의 음표 너비 계산을 사용한다."""
+        return self.timeline._calc_note_width(duration_ms)
 
-        return max(self.min_box_w, scaled)
 
     # --------------------------------------------------
     # '+' 버튼
@@ -398,70 +398,6 @@ class HummingView:
     # 반투명 좌우 화살표
     # --------------------------------------------------
 
-    def _draw_translucent_arrow(
-        self,
-        frame,
-        r: Rect,
-        direction: str,
-        hovered: bool,
-    ):
-        if r[2] <= 0 or r[3] <= 0:
-            return
-
-        overlay = frame.copy()
-
-        fill = (
-            (110, 110, 110)
-            if hovered
-            else (45, 45, 45)
-        )
-
-        cv2.rectangle(
-            overlay,
-            (r[0], r[1]),
-            (r[0] + r[2] - 1, r[1] + r[3] - 1),
-            fill,
-            -1,
-        )
-
-        alpha = 0.65 if hovered else 0.35
-
-        cv2.addWeighted(
-            overlay,
-            alpha,
-            frame,
-            1.0 - alpha,
-            0,
-            frame,
-        )
-
-        color = WHITE if hovered else GRAY
-
-        cx = r[0] + r[2] // 2
-        cy = r[1] + r[3] // 2
-
-        # 화살표를 선으로 그림
-        if direction == "left":
-            pts = [
-                (cx + 5, cy - 9),
-                (cx - 5, cy),
-                (cx + 5, cy + 9),
-            ]
-        else:
-            pts = [
-                (cx - 5, cy - 9),
-                (cx + 5, cy),
-                (cx - 5, cy + 9),
-            ]
-
-        cv2.polylines(
-            frame,
-            [__import__("numpy").array(pts, dtype="int32")],
-            False,
-            color,
-            2,
-            cv2.LINE_AA,
-        )
 
     # --------------------------------------------------
     # 음표 띠
@@ -471,309 +407,119 @@ class HummingView:
         notes = self.engine.notes
         playing = self.engine.playing_index()
 
-        self._note_rects = []
+        # 편집 UI의 이전 프레임 영역 초기화
         self._option_rects = []
-        self._visible_indices = []
-
         self.add_end_rect = (0, 0, 0, 0)
         self.add_after_rect = (0, 0, 0, 0)
-
         self.left_arrow_rect = (0, 0, 0, 0)
         self.right_arrow_rect = (0, 0, 0, 0)
 
-        if not notes:
-            self.scroll_offset = 0.0
-            self.max_scroll = 0.0
-            self.hover = None
+        previous_hover = self.hover
 
+        # 공통 타임라인에 현재 스크롤 상태와 표시 데이터를 전달
+        self.timeline.scroll_offset = self.scroll_offset
+        self.timeline.draw(
+            frame,
+            notes,
+            playing=playing,
+            mouse=self.mouse,
+            dragging=self._dragging_strip,
+            hover=self.hover,
+        )
+
+        # 타임라인이 계산한 상태를 HummingView에서도 사용
+        self.scroll_offset = self.timeline.scroll_offset
+        self.max_scroll = self.timeline.max_scroll
+        self._content_left = self.timeline._content_left
+        self._content_right = self.timeline._content_right
+        self._viewport_width = self.timeline._viewport_width
+        self._visible_indices = self.timeline._visible_indices
+        self._note_rects = self.timeline._note_rects
+        self.left_arrow_rect = self.timeline.left_arrow_rect
+        self.right_arrow_rect = self.timeline.right_arrow_rect
+
+        # 음표가 없으면 편집용 '+' 버튼만 표시
+        if not notes:
+            self.hover = None
             self.add_end_rect = (
                 20,
-                self.strip_y,
-                self.box_h,
-                self.box_h,
+                self.timeline.strip_y,
+                self.timeline.box_h,
+                self.timeline.box_h,
             )
-
-            self._draw_plus_box(
-                frame,
-                self.add_end_rect,
-            )
+            self._draw_plus_box(frame, self.add_end_rect)
             return
 
-        margin = 20
-        arrow_w = 28
-        arrow_gap = 4
-        end_btn_w = self.box_h
-
-        # 전체 음표가 차지하는 시간 계산
-        total_ms = max(
-            n.start_ms + n.duration_ms
-            for n in notes
-        )
-
-        content_width = total_ms * self.pixels_per_ms
-
-        full_width = w - margin * 2
-
-        scrollable = content_width > full_width
-
-        if scrollable:
-            self._content_left = (
-                margin + arrow_w + arrow_gap
-            )
-
-            self._content_right = (
-                w - margin - arrow_w - arrow_gap
-            )
-        else:
-            self._content_left = margin
-            self._content_right = w - margin
-
-        self._viewport_width = max(
-            1,
-            self._content_right - self._content_left,
-        )
-
-        self.max_scroll = max(
-            0.0,
-            content_width - self._viewport_width,
-        )
-
-        self.scroll_offset = max(
-            0.0,
-            min(self.scroll_offset, self.max_scroll),
-        )
-        # ----------------------------------------
-        # 재생 중인 음표를 따라가는 자동 타임라인
-        # ----------------------------------------
-
-        if playing is not None and 0 <= playing < len(notes):
-
-            current_note = notes[playing]
-
-            # 현재 재생 음표의 화면상 중심 위치 계산
-            note_center = (
-                current_note.start_ms * self.pixels_per_ms
-                + self._calc_note_width(current_note.duration_ms) / 2
-            )
-
-            # 현재 음표를 화면 너비의 약 55% 지점에 배치
-            target_scroll = (
-                note_center - self._viewport_width * 0.55
-            )
-
-            # 타임라인 이동 가능 범위 제한
-            target_scroll = max(
-                0.0,
-                min(target_scroll, self.max_scroll),
-            )
-
-            # 한 번에 튀지 않도록 부드럽게 이동
-            smooth_speed = 0.18
-
-            self.scroll_offset += (
-                target_scroll - self.scroll_offset
-            ) * smooth_speed
-
-            # 아주 작은 오차는 제거
-            if abs(target_scroll - self.scroll_offset) < 0.5:
-                self.scroll_offset = target_scroll
-
-        # 화살표를 보여줄 조건
-        strip_zone = (
-            margin,
-            self.strip_y - 8,
-            w - margin * 2,
-            self.box_h + 16,
-        )
-
-        near_strip = _inside(
-            strip_zone,
-            *self.mouse,
-        )
-
-        show_nav = (
-            scrollable
-            and (
-                near_strip
-                or self._dragging_strip
-            )
-        )
-
-        # 화면에 표시할 음표 계산
+        # 마우스가 놓인 음표를 새 hover 대상으로 계산
         new_hover = None
-
-        for idx, n in enumerate(notes):
-            x1 = int(
-                round(
-                    self._content_left
-                    + n.start_ms * self.pixels_per_ms
-                    - self.scroll_offset
-                )
-            )
-
-            bw = self._calc_note_width(n.duration_ms)
-            x2 = x1 + bw
-
-            # 화면 밖 음표 제외
-            visible_x1 = max(
-                self._content_left,
-                x1,
-            )
-
-            visible_x2 = min(
-                self._content_right,
-                x2,
-            )
-
-            if visible_x2 <= visible_x1:
-                continue
-
-            r = (
-                visible_x1,
-                self.strip_y,
-                visible_x2 - visible_x1,
-                self.box_h,
-            )
-
-            self._visible_indices.append(idx)
-            self._note_rects.append(r)
-
-            if _inside(r, *self.mouse):
-                new_hover = idx
-
-        # 기존 팝업 또는 '+' 버튼 위에 마우스가 있으면
-        # 기존 hover 상태를 유지
-        on_popup = (
-            self.hover is not None
-            and self.hover in self._visible_indices
-            and any(
-                _inside(rr, *self.mouse)
-                for rr, _, _ in self._option_rects_for(
-                    self.hover
-                )
-            )
-        )
-
-        on_after_btn = (
-            self.hover is not None
-            and self.hover in self._visible_indices
-            and _inside(
-                self._calc_after_rect(self.hover),
-                *self.mouse,
-            )
-        )
-
-        # 휴지통 위에 마우스가 있어도 원래 음표의 hover를 유지
-        on_delete_btn = (
-            self.hover is not None
-            and self.hover in self._visible_indices
-            and _inside(self.delete_rect, *self.mouse)
-        )
-
-        if new_hover is None and (
-            on_popup or on_after_btn or on_delete_btn
-        ):
-            new_hover = self.hover
-
-        self.hover = new_hover
-
-        # 음표 그리기
-        for idx, r in zip(
+        for idx, rect in zip(
             self._visible_indices,
             self._note_rects,
         ):
-            n = notes[idx]
+            if _inside(rect, *self.mouse):
+                new_hover = idx
+                break
 
-            fill = DARK
+        # 기존 후보 팝업, '+' 버튼, 휴지통 위에 마우스가 있으면
+        # 원래 음표의 hover 상태를 유지
+        keep_previous_hover = (
+            previous_hover is not None
+            and previous_hover in self._visible_indices
+        )
 
-            if idx == playing:
-                fill = GREEN
-            elif n.selected is not None:
-                fill = BLUE
+        on_popup = False
+        on_after_button = False
+        on_delete_button = False
 
-            cv2.rectangle(
-                frame,
-                (r[0], r[1]),
-                (
-                    r[0] + r[2] - 1,
-                    r[1] + r[3] - 1,
-                ),
-                fill,
-                -1,
+        if keep_previous_hover:
+            on_popup = any(
+                _inside(rect, *self.mouse)
+                for rect, _, _ in self._option_rects_for(
+                    previous_hover
+                )
             )
 
-            border = (
-                YELLOW
-                if n.uncertain
-                else GRAY
+            on_after_button = _inside(
+                self._calc_after_rect(previous_hover),
+                *self.mouse,
             )
 
-            cv2.rectangle(
-                frame,
-                (r[0], r[1]),
-                (
-                    r[0] + r[2] - 1,
-                    r[1] + r[3] - 1,
-                ),
-                border,
-                2 if idx == self.hover else 1,
+            on_delete_button = _inside(
+                self.delete_rect,
+                *self.mouse,
             )
 
-            # 너무 좁은 박스에는 글자를 표시하지 않음
-            if r[2] >= 34:
-                self._label(frame, n.name, r)
+        if new_hover is None and (
+            on_popup or on_after_button or on_delete_button
+        ):
+            new_hover = previous_hover
 
-        # 좌우 화살표
-        if show_nav:
-            if self.scroll_offset > 0:
-                self.left_arrow_rect = (
-                    margin,
-                    self.strip_y,
-                    arrow_w,
-                    self.box_h,
-                )
+        self.hover = new_hover
 
-                self._draw_translucent_arrow(
-                    frame,
-                    self.left_arrow_rect,
-                    "left",
-                    _inside(
-                        self.left_arrow_rect,
-                        *self.mouse,
-                    ),
-                )
-
-            if self.scroll_offset < self.max_scroll:
-                self.right_arrow_rect = (
-                    w - margin - arrow_w,
-                    self.strip_y,
-                    arrow_w,
-                    self.box_h,
-                )
-
-                self._draw_translucent_arrow(
-                    frame,
-                    self.right_arrow_rect,
-                    "right",
-                    _inside(
-                        self.right_arrow_rect,
-                        *self.mouse,
-                    ),
-                )
+        # 새 hover 상태를 타임라인 음표 테두리에 반영
+        self.timeline.hover = self.hover
+        self.timeline._draw_note_boxes(
+            frame,
+            DARK,
+            GREEN,
+            BLUE,
+            YELLOW,
+            GRAY,
+        )
 
         # 마지막 음표 뒤에 '+' 버튼 표시
         last = notes[-1]
-
         last_end_x = int(
             round(
                 self._content_left
                 + (last.start_ms + last.duration_ms)
-                * self.pixels_per_ms
+                * self.timeline.pixels_per_ms
                 - self.scroll_offset
             )
         )
 
         plus_x = last_end_x + 2
+        end_btn_w = self.timeline.box_h
 
         if (
             last_end_x <= self._content_right
@@ -781,24 +527,18 @@ class HummingView:
         ):
             self.add_end_rect = (
                 plus_x,
-                self.strip_y,
+                self.timeline.strip_y,
                 end_btn_w,
-                self.box_h,
+                self.timeline.box_h,
             )
+            self._draw_plus_box(frame, self.add_end_rect)
 
-            self._draw_plus_box(
-                frame,
-                self.add_end_rect,
-            )
-
-        # 호버한 음표 바로 뒤에 '+' 및 후보 팝업
+        # 호버한 음표 바로 뒤에 '+' 버튼과 후보 팝업 표시
         if (
             self.hover is not None
             and self.hover in self._visible_indices
         ):
-            candidate = self._calc_after_rect(
-                self.hover
-            )
+            candidate = self._calc_after_rect(self.hover)
 
             if (
                 candidate[2] > 0
@@ -806,16 +546,9 @@ class HummingView:
                 <= self._content_right
             ):
                 self.add_after_rect = candidate
+                self._draw_plus_box(frame, self.add_after_rect)
+                self._draw_options(frame, self.hover)
 
-                self._draw_plus_box(
-                    frame,
-                    self.add_after_rect,
-                )
-
-                self._draw_options(
-                    frame,
-                    self.hover,
-                )
 
     # --------------------------------------------------
     # 음표 위치 계산
