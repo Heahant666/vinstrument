@@ -137,6 +137,8 @@ class PianoPlayer:
 
         # 전체 음파 생성
         self._sequence_audio = self.render(self._sequence_notes)
+        print("[DEBUG] 생성된 오디오 길이:", len(self._sequence_audio))
+        print("[DEBUG] 오디오 최대 진폭:", np.max(np.abs(self._sequence_audio)) if len(self._sequence_audio) > 0 else 0)
 
         # 재생 위치 초기화
         self._sequence_position = 0
