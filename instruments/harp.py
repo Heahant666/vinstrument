@@ -33,9 +33,9 @@ SIDE_HOLD_SEC = 0.6           # 같은 판단이 이 시간 이어져야 배치�
 SIDE_MIN_INTERVAL_SEC = 1.0   # 한 번 바뀐 뒤 최소 이 시간은 유지
 SIDE_MODES = ("auto", "left", "right")   # 아이콘 클릭 순서
 
-PLUCK_COOLDOWN_SEC = 0.12   # 같은 손가락이 같은 현을 다시 튕길 수 있는 최소 간격
+PLUCK_COOLDOWN_SEC = 0.25   # (0.12→0.25 더블 트리거 방지) 같은 손가락이 같은 현을 다시 튕길 수 있는 최소 간격
 VIBRATE_SEC = 0.45          # 현 진동 애니메이션 길이
-ACTIVE_FINGERS = ("thumb", "index", "middle", "ring")   # 새끼손가락(pinky, 랜드마크 20)은 제외
+ACTIVE_FINGERS = ("index",)   # 검지만 (익숙해지면 ("index", "middle")). 새끼손가락(pinky)은 항상 제외
 
 # 현 색 (BGR). 실제 하프처럼 C=빨강, F=파랑, 나머지는 구분되는 밝은 색
 COLOR_C = (70, 70, 235)

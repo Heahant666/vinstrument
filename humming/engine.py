@@ -177,3 +177,31 @@ class HummingEngine:
         if auto_play:
             self.play_all()
         return True
+
+    # ---------- 외부에서 만든 음표 올리기 (자유 연주 녹음 · JSON 불러오기) ----------
+    def load_result(self, result: Optional[HummingResult], message: Optional[str] = None,
+                    auto_play: bool = False) -> bool:
+        """허밍이 아닌 경로(자유 연주 녹음, 저장 파일)로 만든 Note 목록을 '분석 완료(READY)' 상태로 올린다.
+        이후 띠 표시·후보 선택·편집·재생·저장은 허밍 결과와 완전히 같은 코드가 처리한다."""
+        if result is None or not result.notes:
+            self.message = "No notes to load"
+            return False
+        self.player.stop()
+        if self.recorder.is_recording:
+            self.recorder.stop()
+        self.result = result
+        self.last_audio = None
+        self.state = READY
+        self.message = message or f"{len(result.notes)} notes loaded. SPACE: play/stop, hover to edit"
+        if auto_play:
+            self.play_all()
+        return True
+
+    def load_json(self, path: str) -> bool:
+        """J로 저장한 파일을 다시 불러온다 (L 키)."""
+        try:
+            res = HummingResult.load_json(path)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.message = f"Load failed: {exc}"
+            return False
+        return self.load_result(res, f"Loaded {path}")

@@ -3,6 +3,7 @@
 main.py의 웹캠 루프에서 매 프레임 view.draw(frame)을 부르고,
 창을 만든 뒤 view.attach(창이름) 한 번만 부르면 마우스가 연결된다.
 """
+import time
 from typing import Callable, List, Optional, Tuple
 
 import cv2
@@ -21,6 +22,14 @@ RED, GREEN, YELLOW, BLUE = (
     (255, 170, 60),
 )
 
+ORANGE = (0, 140, 255)
+HOVER_PAD = 16          # 팝업(후보·+·휴지통·메뉴) 영역 바깥 이만큼까지는 hover 유지
+HOVER_GRACE_SEC = 0.4   # 완전히 벗어난 뒤에도 이 시간은 팝업 유지
+
+
+def _grow(r: Rect, pad: int) -> Rect:
+    return (r[0] - pad, r[1] - pad, r[2] + pad * 2, r[3] + pad * 2)
+
 
 def _inside(r: Rect, x: int, y: int) -> bool:
     return (
@@ -37,12 +46,26 @@ class HummingView:
         on_text_input: Optional[Callable[[str], None]] = None,
         on_delete: Optional[Callable[[int], None]] = None,
         on_undo: Optional[Callable[[], None]] = None,
+        on_hum_insert: Optional[Callable[[int], None]] = None,        # '+' 메뉴 [마이크] → 허밍으로 삽입
+        on_text_insert: Optional[Callable[[int, str], None]] = None,  # '+' 메뉴 [T] → 텍스트로 삽입
     ):
         self.engine = engine
         self.on_add_pick = on_add_pick
         self.on_text_input = on_text_input
         self.on_delete = on_delete
         self.on_undo = on_undo
+        self.on_hum_insert = on_hum_insert
+        self.on_text_insert = on_text_insert
+
+        # '+' 메뉴: [마이크] [T] + "Enter: C4"
+        self.plus_menu_pos: Optional[int] = None     # 열려 있으면 삽입 위치
+        self._plus_menu_kind = "end"                 # "end" = 맨 뒤 '+', "after" = 호버 음 뒤 '+'
+        self.menu_hum_rect: Rect = (0, 0, 0, 0)
+        self.menu_text_rect: Rect = (0, 0, 0, 0)
+
+        # 끈끈한 hover (팝업으로 마우스를 옮기는 동안 사라지지 않게)
+        self._hover_zone: Optional[Rect] = None      # 지난 프레임의 팝업 전체 영역
+        self._hover_left_at: Optional[float] = None
 
         self.mouse = (-1, -1)
 
@@ -65,6 +88,10 @@ class HummingView:
         ] = []
 
         self.mic_rect: Rect = (0, 0, 0, 0)
+        # 띠 보이기/숨기기 (눈 아이콘) · 연주 삽입 커서 (음표 클릭으로 설정, 다시 클릭하면 해제)
+        self.visible: bool = True
+        self.eye_rect: Rect = (0, 0, 0, 0)
+        self.cursor: Optional[int] = None
         self.text_icon_rect: Rect = (0, 0, 0, 0)
         self.add_end_rect: Rect = (0, 0, 0, 0)
         self.add_after_rect: Rect = (0, 0, 0, 0)
@@ -150,7 +177,7 @@ class HummingView:
                             self._pending_click[0]
                             if self._pending_click else x
                         )
-                    ) > 3:
+                    ) > 8:                      # 8px 이상 끌어야 드래그(그 전엔 클릭으로 인정)
                         self._drag_moved = True
                         self._pending_click = None
 
@@ -182,11 +209,19 @@ class HummingView:
         if self.engine.state == RECORDING:
             self._draw_progress(frame, w, h)
 
-        if self.engine.state == READY:
+        if self.engine.state == READY and self.visible:
             self._draw_notes(frame, w)
-
-        # 음표와 '+' 버튼을 모두 그린 뒤 편집 버튼을 가장 위에 그린다.
-        self._draw_edit_buttons(frame, w, h)
+            self._draw_cursor(frame)
+            # 음표와 '+' 버튼을 모두 그린 뒤 편집 버튼을 가장 위에 그린다.
+            self._draw_edit_buttons(frame, w, h)
+            self._draw_plus_menu(frame, w)
+            self._hover_zone = self._build_hover_zone()   # 다음 프레임의 hover 판정에 쓴다
+        else:
+            self.hover = None
+            self._hover_zone = None
+            self._option_rects = []
+            self._visible_indices, self._note_rects = [], []
+        self._draw_eye(frame, h)
 
         msg_x = 122 if self.engine.state != RECORDING else 70
         cv2.putText(
@@ -641,41 +676,8 @@ class HummingView:
             if _inside(r, *self.mouse):
                 new_hover = idx
 
-        # 기존 팝업 또는 '+' 버튼 위에 마우스가 있으면
-        # 기존 hover 상태를 유지
-        on_popup = (
-            self.hover is not None
-            and self.hover in self._visible_indices
-            and any(
-                _inside(rr, *self.mouse)
-                for rr, _, _ in self._option_rects_for(
-                    self.hover
-                )
-            )
-        )
-
-        on_after_btn = (
-            self.hover is not None
-            and self.hover in self._visible_indices
-            and _inside(
-                self._calc_after_rect(self.hover),
-                *self.mouse,
-            )
-        )
-
-        # 휴지통 위에 마우스가 있어도 원래 음표의 hover를 유지
-        on_delete_btn = (
-            self.hover is not None
-            and self.hover in self._visible_indices
-            and _inside(self.delete_rect, *self.mouse)
-        )
-
-        if new_hover is None and (
-            on_popup or on_after_btn or on_delete_btn
-        ):
-            new_hover = self.hover
-
-        self.hover = new_hover
+        # 끈끈한 hover: 팝업 근처면 유지, 벗어나도 잠깐 유지
+        self.hover = self._update_hover(new_hover)
 
         # 음표 그리기
         for idx, r in zip(
@@ -961,6 +963,30 @@ class HummingView:
         x, y = self._click
         self._click = None
 
+        # '+' 메뉴가 열려 있으면 메뉴 항목부터
+        if self.plus_menu_pos is not None:
+            pos = self.plus_menu_pos
+            if _inside(self.menu_hum_rect, x, y):
+                self.close_plus_menu()
+                if callable(self.on_hum_insert):
+                    self.on_hum_insert(pos)
+                return
+            if _inside(self.menu_text_rect, x, y):
+                self.close_plus_menu()
+                text = self.prompt_text_dialog()
+                if text and text.strip() and callable(self.on_text_insert):
+                    self.on_text_insert(pos, text.strip())
+                return
+            if not (_inside(self.add_end_rect, x, y) or _inside(self.add_after_rect, x, y)):
+                self.close_plus_menu()      # 다른 곳 클릭 → 메뉴만 닫고 그 클릭은 평소대로 처리
+
+        # 눈 아이콘: 띠 보이기/숨기기
+        if _inside(self.eye_rect, x, y):
+            self.visible = not self.visible
+            self.close_plus_menu()
+            return
+        if not self.visible and self.engine.state == READY:
+            return                               # 숨긴 동안엔 마이크·텍스트 외 클릭 무시
         # 마이크 클릭
         if _inside(self.mic_rect, x, y):
             self.engine.toggle_record()
@@ -1022,21 +1048,20 @@ class HummingView:
             and _inside(self.add_after_rect, x, y)
         ):
             pos = self.hover + 1
-            self.hover = None
-
-            if callable(self.on_add_pick):
-                self.on_add_pick(pos)
-
+            if self.plus_menu_pos == pos and self._plus_menu_kind == "after":
+                self.close_plus_menu()          # 같은 '+' 다시 클릭 → 닫기
+            else:
+                self.open_plus_menu(pos, "after")
             return
 
         # 마지막 음표 뒤에 '+' 클릭
         if _inside(self.add_end_rect, x, y):
             pos = len(self.engine.notes)
             self.hover = None
-
-            if callable(self.on_add_pick):
-                self.on_add_pick(pos)
-
+            if self.plus_menu_pos == pos and self._plus_menu_kind == "end":
+                self.close_plus_menu()
+            else:
+                self.open_plus_menu(pos, "end")
             return
 
         # 후보 음표 선택
@@ -1057,8 +1082,137 @@ class HummingView:
                     note.final_midi,
                     note.duration_ms,
                 )
-
+                # 커서: 이 음표 뒤에 연주한 음이 들어간다. 같은 음표를 다시 클릭하면 해제
+                self.cursor = None if self.cursor == idx else idx
+                self.engine.message = (
+                    f"Play the instrument -> notes go after #{idx + 1}  (click again to cancel)"
+                    if self.cursor is not None else "Insert cursor off"
+                )
                 return
+    # --------------------------------------------------
+    # 눈 아이콘(띠 보이기/숨기기) · 연주 삽입 커서
+    # --------------------------------------------------
+
+    def _draw_eye(self, frame, h):
+        tx, ty, tw, th = self.text_icon_rect
+        size = th if th > 0 else 36
+        x, y = (tx + tw + 8) if tw > 0 else 70, ty if th > 0 else h - 54
+        self.eye_rect = (x, y, size, size)
+        hovered = _inside(self.eye_rect, *self.mouse)
+        cv2.rectangle(frame, (x, y), (x + size - 1, y + size - 1), (70, 70, 70) if self.visible else (40, 40, 40), -1)
+        cv2.rectangle(frame, (x, y), (x + size - 1, y + size - 1), WHITE if hovered else GRAY, 1)
+        cx, cy = x + size // 2, y + size // 2
+        cv2.ellipse(frame, (cx, cy), (11, 6), 0, 0, 360, WHITE, 1, cv2.LINE_AA)
+        cv2.circle(frame, (cx, cy), 3, WHITE, -1, cv2.LINE_AA)
+        if not self.visible:                     # 감은 눈: 사선
+            cv2.line(frame, (cx - 12, cy + 9), (cx + 12, cy - 9), (60, 60, 230), 2, cv2.LINE_AA)
+
+    def _draw_cursor(self, frame):
+        if self.cursor is None:
+            return
+        if self.cursor >= len(self.engine.notes):
+            self.cursor = None
+            return
+        if self.cursor not in self._visible_indices:
+            return
+        r = self._note_rects[self._vis_pos(self.cursor)]
+        x = r[0] + r[2]
+        cv2.line(frame, (x, r[1] - 4), (x, r[1] + r[3] + 4), ORANGE, 3, cv2.LINE_AA)
+        cv2.putText(frame, "PLAY", (x - 14, r[1] + r[3] + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.4, ORANGE, 1, cv2.LINE_AA)
+
+    # --------------------------------------------------
+    # 끈끈한 hover: 살짝 벗어나도 팝업 유지
+    # --------------------------------------------------
+
+    def _update_hover(self, new_hover: Optional[int]) -> Optional[int]:
+        if self.plus_menu_pos is not None and self._plus_menu_kind == "after" and self.hover is not None:
+            return self.hover                       # 메뉴가 열려 있으면 고정
+        if new_hover is not None:
+            self._hover_left_at = None
+            return new_hover
+        if self.hover is None or self.hover not in self._visible_indices:
+            return None
+        if self._hover_zone and _inside(_grow(self._hover_zone, HOVER_PAD), *self.mouse):
+            self._hover_left_at = None              # 팝업·+·휴지통 근처 → 유지
+            return self.hover
+        now = time.perf_counter()
+        if self._hover_left_at is None:
+            self._hover_left_at = now
+        if now - self._hover_left_at < HOVER_GRACE_SEC:
+            return self.hover                       # 잠깐 벗어남 → 유지
+        self._hover_left_at = None
+        return None
+
+    def _build_hover_zone(self) -> Optional[Rect]:
+        rects: List[Rect] = []
+        if self.hover is not None and self.hover in self._visible_indices:
+            rects.append(self._note_rects[self._vis_pos(self.hover)])
+        rects += [r for r, _, _ in self._option_rects]
+        rects += [self.add_after_rect, self.delete_rect, self.menu_hum_rect, self.menu_text_rect]
+        rects = [r for r in rects if r[2] > 0 and r[3] > 0]
+        if not rects:
+            return None
+        x1 = min(r[0] for r in rects)
+        y1 = min(r[1] for r in rects)
+        x2 = max(r[0] + r[2] for r in rects)
+        y2 = max(r[1] + r[3] for r in rects)
+        return (x1, y1, x2 - x1, y2 - y1)
+
+    # --------------------------------------------------
+    # '+' 메뉴: [마이크] [T]  + "Enter: C4"
+    # --------------------------------------------------
+
+    def open_plus_menu(self, pos: int, kind: str) -> None:
+        self.plus_menu_pos, self._plus_menu_kind = pos, kind
+
+    def close_plus_menu(self) -> None:
+        self.plus_menu_pos = None
+        self.menu_hum_rect = self.menu_text_rect = (0, 0, 0, 0)
+
+    def enter_pressed(self) -> bool:
+        """메뉴가 열린 채 Enter → 기본 도(C4) 삽입 후 방향키로 조절. 처리했으면 True."""
+        if self.plus_menu_pos is None:
+            return False
+        pos = self.plus_menu_pos
+        self.close_plus_menu()
+        self.hover = None
+        if callable(self.on_add_pick):
+            self.on_add_pick(pos)
+        return True
+
+    def _draw_plus_menu(self, frame, w):
+        if self.plus_menu_pos is None or self.engine.state != READY:
+            self.menu_hum_rect = self.menu_text_rect = (0, 0, 0, 0)
+            return
+        anchor = self.add_end_rect if self._plus_menu_kind == "end" else self.add_after_rect
+        if anchor[2] <= 0:                          # 스크롤로 '+'가 안 보이면 메뉴도 숨김
+            self.menu_hum_rect = self.menu_text_rect = (0, 0, 0, 0)
+            return
+        ax, ay, aw, ah = anchor
+        size, gap = self.box_h, 4
+        x = ax + aw + gap                           # '+' 오른쪽에 가로로 [마이크][T]
+        if x + size * 2 + gap > w - 10:
+            x = ax - gap - size * 2 - gap
+        self.menu_hum_rect = (x, ay, size, size)
+        self.menu_text_rect = (x + size + gap, ay, size, size)
+        self._draw_icon_box(frame, self.menu_hum_rect, "mic")
+        self._draw_icon_box(frame, self.menu_text_rect, "text")
+        cv2.putText(frame, "Enter: C4", (x, ay + size + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.4, YELLOW, 1, cv2.LINE_AA)
+
+    def _draw_icon_box(self, frame, r: Rect, kind: str):
+        hovered = _inside(r, *self.mouse)
+        x, y, bw, bh = r
+        cv2.rectangle(frame, (x, y), (x + bw - 1, y + bh - 1), BLUE if hovered else (70, 70, 70), -1)
+        cv2.rectangle(frame, (x, y), (x + bw - 1, y + bh - 1), WHITE if hovered else GRAY, 1)
+        cx, cy = x + bw // 2, y + bh // 2
+        if kind == "mic":
+            cv2.rectangle(frame, (cx - 4, cy - 10), (cx + 4, cy + 2), WHITE, -1, cv2.LINE_AA)
+            cv2.ellipse(frame, (cx, cy + 2), (7, 7), 0, 0, 180, WHITE, 1, cv2.LINE_AA)
+            cv2.line(frame, (cx, cy + 9), (cx, cy + 13), WHITE, 1, cv2.LINE_AA)
+        else:
+            cv2.line(frame, (cx - 7, cy - 8), (cx + 7, cy - 8), WHITE, 2, cv2.LINE_AA)
+            cv2.line(frame, (cx, cy - 8), (cx, cy + 10), WHITE, 2, cv2.LINE_AA)
+
     def _draw_edit_buttons(self, frame, w, h):
         # --------------------------------
         # 휴지통: 호버한 음표의 '+' 버튼 바로 아래
