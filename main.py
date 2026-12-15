@@ -59,6 +59,7 @@ def insert_pos(view, engine, before):
 
 
 def draw_exit_button(frame):
+    """화면 오른쪽 위에 Exit 버튼 표시"""
     h, w, _ = frame.shape
     x1, y1, x2, y2 = w - 120, 20, w - 20, 60
     cv2.rectangle(frame, (x1, y1), (x2, y2), (50, 50, 180), -1)
@@ -156,6 +157,7 @@ def main():
             engine.load_result(result, f"REC: {len(result.notes)} notes. SPACE: play, hover: edit")
         view.cursor = None
 
+    # 마우스 콜백은 창마다 하나뿐 → 허밍과 악기/버튼 둘에게 넘겨 주는 함수로 묶는다
     def on_mouse(event, x, y, flags, param):
         nonlocal exit_clicked
         view._on_mouse(event, x, y, flags, param)
@@ -234,6 +236,7 @@ def main():
 
             raw_key = cv2.waitKeyEx(1)
             if exit_clicked:
+                exit_clicked = False
                 break
             if raw_key == -1:
                 continue
