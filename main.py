@@ -20,39 +20,6 @@ from audio.harp_player import HarpPlayer
 
 WINDOW = "Virtual Instrument"
 
-# 연주 모드
-MODE_FREE_PLAY = "free_play"
-MODE_HUMMING = "humming"
-
-
-def draw_mode_buttons(frame, current_mode):
-    """화면 위쪽에 모드 선택 버튼을 표시한다."""
-    h, w, _ = frame.shape
-
-    buttons = {
-        MODE_FREE_PLAY: (w - 600, 80, w - 450, 120),
-        MODE_HUMMING: (w - 440, 80, w - 290, 120),
-    }
-
-    for mode, (x1, y1, x2, y2) in buttons.items():
-        if mode == current_mode:
-            color = (180, 100, 30)  # 선택된 모드
-        else:
-            color = (60, 60, 60)    # 선택되지 않은 모드
-
-        cv2.rectangle(frame, (x1, y1), (x2, y2), color, -1)
-        cv2.rectangle(frame, (x1, y1), (x2, y2), WHITE, 2)
-
-        label = "FREE PLAY" if mode == MODE_FREE_PLAY else "HUMMING"
-        text_size = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)[0]
-
-        text_x = x1 + (x2 - x1 - text_size[0]) // 2
-        text_y = y1 + (y2 - y1 + text_size[1]) // 2
-
-        cv2.putText(frame, label, (text_x, text_y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, WHITE, 2)
-
-    return buttons
-
 # waitKeyEx 방향키 코드: Windows 값 + Linux/Mac 값(65361~65364)
 LEFT_KEYS = (2424832, 65361)
 UP_KEYS = (2490368, 65362)
@@ -96,13 +63,13 @@ def draw_exit_button(frame):
 def draw_record_button(frame, recorder):
     """녹음 버튼. 녹음 중이면 깜빡이는 빨간 점 + 상단 'REC 00:05 · 3 notes' 배너."""
     h, w, _ = frame.shape
-    cx, cy, r = 36, h - 42, 22
+    cx, cy, r = 36, h - 36, 22
 
     if recorder.is_recording:
         blink = int(time.perf_counter() * 2) % 2 == 0          # 0.5초 간격 깜빡임
         cv2.circle(frame, (cx, cy), r + 6, RED, 2)             # 바깥 테두리
         cv2.circle(frame, (cx, cy), r, RED if blink else (0, 0, 120), -1)
-        cv2.putText(frame, "STOP", (cx - 22, cy + 42), cv2.FONT_HERSHEY_SIMPLEX, 0.5, RED, 2)
+        cv2.putText(frame, "STOP", (cx - 22, cy + 32), cv2.FONT_HERSHEY_SIMPLEX, 0.5, RED, 2)
 
         # 상단 배너 (반투명 빨강)
         text = f"REC  {int(recorder.elapsed_sec) // 60:02d}:{int(recorder.elapsed_sec) % 60:02d}   {recorder.count} notes"
@@ -119,7 +86,7 @@ def draw_record_button(frame, recorder):
     else:
         cv2.circle(frame, (cx, cy), r, (0, 0, 200), -1)
         cv2.circle(frame, (cx, cy), r, WHITE, 2)
-        cv2.putText(frame, "REC", (cx - 16, cy + 42), cv2.FONT_HERSHEY_SIMPLEX, 0.5, WHITE, 1)
+        cv2.putText(frame, "REC", (cx - 16, cy + 32), cv2.FONT_HERSHEY_SIMPLEX, 0.5, WHITE, 1)
 
     return (cx - r, cy - r, cx + r, cy + r)
 
@@ -128,12 +95,6 @@ def main():
     selected_instrument = select_instrument()
     if selected_instrument is None:
         return False
-
-    # 현재 연주 모드 (기본값: 자유연주)
-    current_mode = MODE_FREE_PLAY
-
-    # 모드 버튼 위치
-    mode_button_bounds = {}
 
     camera = Camera()
     tracker = HandTracker()
@@ -195,15 +156,7 @@ def main():
 
     # 마우스 콜백은 창마다 하나뿐 → 허밍과 악기/버튼 둘에게 넘겨 주는 함수로 묶는다
     def on_mouse(event, x, y, flags, param):
-        nonlocal exit_clicked, current_mode
-
-        if event == cv2.EVENT_LBUTTONDOWN:
-            # 모드 버튼 클릭 확인
-            for mode, (x1, y1, x2, y2) in mode_button_bounds.items():
-                if x1 <= x <= x2 and y1 <= y <= y2:
-                    current_mode = mode
-                    print(f"[MODE] {current_mode}")
-                    return
+        nonlocal exit_clicked
 
         view._on_mouse(event, x, y, flags, param)
         instrument.handle_mouse(event, x, y, flags, param)
@@ -211,22 +164,22 @@ def main():
         if event != cv2.EVENT_LBUTTONDOWN:
             return
 
+        # EXIT 버튼
         x1, y1, x2, y2 = exit_button_bounds
         if x1 <= x <= x2 and y1 <= y <= y2:
             exit_clicked = True
             return
 
-        # 자유연주 모드에서만 녹음 버튼 클릭 처리
-        if current_mode == MODE_FREE_PLAY and record_button_bounds is not None:
-            x1, y1, x2, y2 = record_button_bounds
+        # 자유연주 녹음 버튼
+        x1, y1, x2, y2 = record_button_bounds
 
-            if x1 <= x <= x2 and y1 <= y <= y2:
-                if recorder.is_recording:
-                    finish_recording()
-                else:
-                    recorder.start()
-                    engine.message = "REC started - play the instrument, click STOP to finish"
-                    print("[REC] start")
+        if x1 <= x <= x2 and y1 <= y <= y2:
+            if recorder.is_recording:
+                finish_recording()
+            else:
+                recorder.start()
+                engine.message = "REC started - play the instrument, click STOP to finish"
+                print("[REC] start")
 
     cv2.setMouseCallback(WINDOW, on_mouse)
 
@@ -273,7 +226,7 @@ def main():
                 midi, upcoming = None, []
 
             # 손동작 입력: 자유연주 모드이거나, '+' 메뉴의 연주 삽입이 켜져 있을 때
-            accept_hands = current_mode == MODE_FREE_PLAY or view.play_insert_pos is not None
+            accept_hands = True
 
             if selected_instrument == "piano":
                 if accept_hands:
@@ -305,15 +258,13 @@ def main():
             editor.update()
             view.draw(
                 frame,
-                show_humming_ui=(current_mode == MODE_HUMMING)
+                show_humming_ui=True
             )
             editor.draw(frame, view)
-            mode_button_bounds = draw_mode_buttons(frame, current_mode)
+            
             exit_button_bounds = draw_exit_button(frame)
-            if current_mode == MODE_FREE_PLAY:
-                record_button_bounds = draw_record_button(frame, recorder)
-            else:
-                record_button_bounds = None
+            record_button_bounds = draw_record_button(frame, recorder)
+        
             cv2.imshow(WINDOW, frame)
 
             raw_key = cv2.waitKeyEx(1)

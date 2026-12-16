@@ -265,7 +265,7 @@ class HummingView:
             self.delete_rect = (0, 0, 0, 0)
         self._draw_eye(frame, h)
 
-        msg_x = 122 if self.engine.state != RECORDING else 70
+        msg_x = 215 if self.engine.state != RECORDING else 260
         cv2.putText(frame, self.engine.message, (msg_x, h - 14),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, WHITE, 1, cv2.LINE_AA)
 
@@ -276,7 +276,7 @@ class HummingView:
     # --------------------------------------------------
 
     def _draw_mic(self, frame, h):
-        cx, cy, r = 36, h - 36, 22
+        cx, cy, r = 90, h - 36, 22
 
         self.mic_rect = (cx - r, cy - r, 2 * r, 2 * r)
 
@@ -296,7 +296,7 @@ class HummingView:
             self.text_icon_rect = (0, 0, 0, 0)
             return
 
-        x, y, bw, bh = 68, h - 54, 36, 36
+        x, y, bw, bh = 125, h - 54, 36, 36
         self.text_icon_rect = (x, y, bw, bh)
 
         hovered = _inside(self.text_icon_rect, *self.mouse)
@@ -339,7 +339,7 @@ class HummingView:
 
         frac = min(1.0, rec.elapsed() / rec.max_sec)
 
-        x0, x1, y = 70, w - 20, h - 40
+        x0, x1, y = 120, w - 20, h - 36
 
         cv2.rectangle(frame, (x0, y - 6), (x1, y + 6), DARK, -1)
         cv2.rectangle(frame, (x0, y - 6), (x0 + int((x1 - x0) * frac), y + 6), RED, -1)
@@ -855,6 +855,9 @@ class HummingView:
     # --------------------------------------------------
 
     def _draw_eye(self, frame, h):
+        if self.engine.state == RECORDING:
+                    self.text_icon_rect = (0, 0, 0, 0)
+                    return
         tx, ty, tw, th = self.text_icon_rect
         size = th if th > 0 else 36
         x, y = (tx + tw + 8) if tw > 0 else 70, ty if th > 0 else h - 54
