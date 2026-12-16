@@ -1,11 +1,12 @@
-"""자유 연주(건반 누름·현 튕김)로 나온 음을 악보 띠의 '커서' 뒤에 끼워 넣는다.
+"""자유 연주(건반 누름·현 튕김)로 나온 음을 악보 띠의 '+' 위치에 끼워 넣는다.
 
 사용 흐름 (main.py):
-  1. 사용자가 띠의 음표를 클릭 → view.cursor = 그 음표 번호 (주황 막대 표시)
-  2. 건반/현을 연주 → insert_played_note(document, view.cursor, midi, ...) 가 그 음을 커서 뒤에 넣고
-     새 음표 번호를 돌려준다 → view.cursor 를 그 번호로 옮긴다 (연속 연주 시 차례로 이어짐)
-  3. 음표를 다시 클릭하면 커서 해제 → 연주는 소리만 난다
-이 모듈은 document.notes(Note 목록) 만 손대므로 MusicDocument / HummingEngine 어느 쪽에도 쓸 수 있다.
+  1. 띠의 '+' 를 눌러 메뉴([마이크] [T] [건반])를 열고 [건반] 아이콘 클릭
+     → view.play_insert_pos = 그 '+' 위치 (이 인덱스 앞에 들어감), 주황 PLAY 막대 표시
+  2. 건반/현을 연주 → insert_played_note(document, view.play_insert_pos, midi, ...) 가 그 자리에 음을 넣고
+     새 음표 번호를 돌려준다 → view.play_insert_pos = 새 번호 + 1 (연속 연주 시 차례로 이어짐)
+  3. ESC 또는 [건반] 아이콘을 다시 누르면 종료 → 연주는 소리만 난다
+이 모듈은 document.notes(Note 목록) 만 손대므로 MusicDocument / HummingEngine / NoteEditor 어느 쪽에도 쓸 수 있다.
 """
 import copy
 import statistics
@@ -58,12 +59,13 @@ def _fix_total(doc, notes) -> None:
         r.duration_ms = max((n.start_ms + n.duration_ms for n in notes), default=0)
 
 
-def insert_played_note(doc, after_idx: Optional[int], midi: int,
+def insert_played_note(doc, at: Optional[int], midi: int,
                        note_range=(21, 108), scale: Optional[Sequence[int]] = None,
                        duration_ms: Optional[int] = None) -> Optional[int]:
-    """after_idx 번 음표 뒤에 midi 를 끼워 넣고 새 음표의 번호를 돌려준다. 실패하면 None."""
+    """at 번 음표 앞('+' 위치)에 midi 를 끼워 넣고 새 음표의 번호를 돌려준다. 실패하면 None.
+    at == len(notes) 이면 맨 뒤에 붙는다. 뒤 음표들은 빈틈없이 밀려난다."""
     notes = _notes_of(doc)
-    if notes is None or after_idx is None:
+    if notes is None or at is None:
         return None
     lo, hi = note_range
     if scale and midi not in scale:
@@ -71,16 +73,19 @@ def insert_played_note(doc, after_idx: Optional[int], midi: int,
     midi = max(lo, min(hi, midi))
 
     if duration_ms is None:
-        dur = int(statistics.median(n.duration_ms for n in notes)) if notes else DEFAULT_DUR_MS
+        durs = [n.duration_ms for n in notes if not getattr(n, "rest", False)]
+        dur = int(statistics.median(durs)) if durs else DEFAULT_DUR_MS
         duration_ms = max(MIN_DUR_MS, min(MAX_DUR_MS, dur))
 
     _push_undo(doc, notes)
-    at = max(0, min(after_idx + 1, len(notes)))
+    at = max(0, min(at, len(notes)))
     start = notes[at - 1].start_ms + notes[at - 1].duration_ms if at > 0 else 0
     new = Note(midi=midi, midi_float=float(midi), start_ms=start, duration_ms=duration_ms,
                confidence=1.0, candidates=_candidates(midi, note_range, scale))
-    for n in notes[at:]:                        # 뒤 음표들은 밀어낸다
-        n.start_ms += duration_ms
+    if at < len(notes):                         # 뒤 음표들은 새 음 끝에 바로 붙도록 밀어낸다
+        shift = start + duration_ms - notes[at].start_ms
+        for n in notes[at:]:
+            n.start_ms += shift
     notes.insert(at, new)
     _fix_total(doc, notes)
     return at
