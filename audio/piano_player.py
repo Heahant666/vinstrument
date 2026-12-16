@@ -98,6 +98,10 @@ class PianoPlayer:
         # 각 음을 시작 시간에 맞춰 배치
         for note in notes:
 
+            # 쉼(rest) 음표는 시간만 차지하고 소리는 넣지 않는다
+            if getattr(note, "rest", False):
+                continue
+
             start = int(self.sr * note.start_ms / 1000)
 
             sound = self.tone(
@@ -255,7 +259,7 @@ class PianoPlayer:
 
             self._sequence_paused = False
 
-    # 현재 재생 중인 음의 인덱스 반환
+    # 현재 재생 중인 음의 인덱스 반환 (쉼 음표 포함)
     def current_index(self):
 
         with self._lock:

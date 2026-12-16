@@ -4,6 +4,8 @@ MusicRecorder가 모은 음표(.midi .start_ms .duration_ms — 객체든 dict�
 바꿔 engine.load_result()에 올리면, 띠 표시·후보 팝업·길이/삭제/삽입/되돌리기·재생·저장이
 허밍 결과와 완전히 같은 코드로 동작한다.
 
+연주하지 않은 구간(무음)은 빈 띠로 벌려 두지 않고, 다음 음 바로 앞에 붙은 쉼(rest) 음표로 바꾼다.
+
 후보(candidates):
   - scale=None (피아노) : 반음 위·아래 (candidates.make_candidates와 동일 규칙)
   - scale=[midi, ...] (하프) : 이웃 현 두 개 (하프에 없는 음은 가장 가까운 현으로 보정)
@@ -11,7 +13,7 @@ MusicRecorder가 모은 음표(.midi .start_ms .duration_ms — 객체든 dict�
 from typing import Iterable, List, Optional, Sequence, Tuple
 
 from .candidates import make_candidates
-from .model import HummingResult, Note
+from .model import HummingResult, Note, fill_rests
 
 MIN_DUR_MS = 120        # 이보다 짧게 찍힌 음은 이 길이로
 MAX_DUR_MS = 2000       # 다음 음까지 오래 비어 있어도 이 길이까지만
@@ -87,14 +89,15 @@ def result_from_recorded(
         n.flags = ["live"]
         notes.append(n)
 
-    # 첫 음이 0ms에서 시작하도록 전체를 당긴다
-    t0 = notes[0].start_ms
-    for n in notes:
-        n.start_ms -= t0
-    # 다음 음과 겹치면 다음 음 시작에서 자른다 (편집기의 '밀기' 계산이 단순해진다)
+    # 다음 음과 겹치면 다음 음 시작에서 자른다
     for a, b in zip(notes, notes[1:]):
         if b.start_ms > a.start_ms and a.start_ms + a.duration_ms > b.start_ms:
             a.duration_ms = max(MIN_DUR_MS, b.start_ms - a.start_ms)
+
+    # 첫 음을 0ms로 당기고, 무음 구간은 다음 음 앞에 붙은 쉼 음표로 바꿔 띠를 빈틈없이 배치
+    notes = fill_rests(notes, trim_lead=True)
+    if not notes:
+        return None
 
     total = max(n.start_ms + n.duration_ms for n in notes)
     return HummingResult(notes=notes, sample_rate=sample_rate, duration_ms=total)

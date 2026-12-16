@@ -25,12 +25,14 @@ def tone(midi: int, duration_ms: int, sr: int = SR) -> np.ndarray:
 
 
 def render(notes: List[Note], sr: int = SR) -> np.ndarray:
-    """음 목록을 실제 타이밍대로 한 버퍼에 섞는다."""
+    """음 목록을 실제 타이밍대로 한 버퍼에 섞는다. 쉼(rest) 음표는 시간만 차지하고 소리는 넣지 않는다."""
     if not notes:
         return np.zeros(sr // 2, dtype=np.float32)
     total_ms = max(n.start_ms + n.duration_ms for n in notes) + 800
     buf = np.zeros(int(sr * total_ms / 1000), dtype=np.float32)
     for n in notes:
+        if getattr(n, "rest", False):
+            continue
         s = int(sr * n.start_ms / 1000)
         seg = tone(n.final_midi, max(n.duration_ms, 150) + 300, sr)
         seg = seg[: len(buf) - s]
@@ -142,7 +144,7 @@ class TonePlayer:
         return self._paused
 
     def current_index(self) -> Optional[int]:
-        """현재 재생 위치에 해당하는 음표 인덱스. 무음/정지 구간이면 None."""
+        """현재 재생 위치에 해당하는 음표 인덱스(쉼 음표 포함). 정지 구간이면 None."""
         if not self._notes:
             return None
         if self._started_at is None and not self._paused:

@@ -26,7 +26,7 @@ MODE_HUMMING = "humming"
 
 
 def draw_mode_buttons(frame, current_mode):
-    """화면 왼쪽 위에 모드 선택 버튼을 표시한다."""
+    """화면 위쪽에 모드 선택 버튼을 표시한다."""
     h, w, _ = frame.shape
 
     buttons = {
@@ -44,17 +44,12 @@ def draw_mode_buttons(frame, current_mode):
         cv2.rectangle(frame, (x1, y1), (x2, y2), WHITE, 2)
 
         label = "FREE PLAY" if mode == MODE_FREE_PLAY else "HUMMING"
-        text_size = cv2.getTextSize(
-            label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2
-        )[0]
+        text_size = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)[0]
 
         text_x = x1 + (x2 - x1 - text_size[0]) // 2
         text_y = y1 + (y2 - y1 + text_size[1]) // 2
 
-        cv2.putText(
-            frame, label, (text_x, text_y),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.55, WHITE, 2
-        )
+        cv2.putText(frame, label, (text_x, text_y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, WHITE, 2)
 
     return buttons
 
@@ -88,14 +83,6 @@ def select_instrument():
             return None
 
 
-def insert_pos(view, engine, before):
-    """단축키 삽입 위치: 마우스를 올린 음의 앞/뒤. 띠 밖이면 맨 뒤."""
-    total = len(engine.notes)
-    if view.hover is None:
-        return total
-    return view.hover if before else view.hover + 1
-
-
 def draw_exit_button(frame):
     """화면 오른쪽 위에 Exit 버튼 표시"""
     h, w, _ = frame.shape
@@ -107,7 +94,7 @@ def draw_exit_button(frame):
 
 
 def draw_record_button(frame, recorder):
-    """EXIT 아래 녹음 버튼. 녹음 중이면 깜빡이는 빨간 점 + 상단 'REC 00:05 · 3 notes' 배너."""
+    """녹음 버튼. 녹음 중이면 깜빡이는 빨간 점 + 상단 'REC 00:05 · 3 notes' 배너."""
     h, w, _ = frame.shape
     cx, cy, r = 36, h - 42, 22
 
@@ -165,19 +152,23 @@ def main():
         player = HarpPlayer()
         note_range = harp.note_range
         scale = [note_name_to_midi(n) for n in HARP_NOTES]       # 후보 = 이웃 현
-    save_path = f"recordings/{selected_instrument}_last_result.json"
 
     engine = HummingEngine(player=player, min_sec=0, max_sec=15, note_range=note_range)
     editor = NoteEditor(engine)
     recorder = FreeRecorder()
     view = HummingView(
         engine,
-        on_add_pick=editor.begin_pick,          # '+' 메뉴 Enter → 기본 도, 방향키로 조절
-        on_hum_insert=editor.begin_hum_insert,  # '+' 메뉴 [마이크]
-        on_text_insert=editor.insert_text,      # '+' 메뉴 [T], 10음 제한
-        on_text_input=lambda text: editor.insert_text(len(editor.notes), text),
+        on_add_pick=editor.begin_pick,
+        on_hum_insert=editor.begin_hum_insert,
+        on_text_insert=editor.insert_text,
+        on_text_input=lambda text: (
+            editor.insert_text(len(editor.notes), text)
+            if editor.notes
+            else engine.set_notes_from_text(text, auto_play=True)
+        ),
         on_delete=editor.delete,
         on_undo=editor.undo,
+        on_clear_all=editor.clear_all,          # 전체 삭제 버튼 (되돌리기로 복구 가능)
     )
 
     exit_button_bounds = (0, 0, 0, 0)
@@ -194,20 +185,13 @@ def main():
             print("[REC] nothing played")
             return
 
-        recorded_result = result_from_recorded(
-            recorded,
-            note_range,
-            scale
-        )
+        recorded_result = result_from_recorded(recorded, note_range, scale)
 
         if recorded_result is not None:
             success = engine.append_result(recorded_result)
 
             if success:
-                print(
-                    f"[REC] appended to timeline: "
-                    f"{len(recorded_result.notes)} notes"
-                )
+                print(f"[REC] appended to timeline: {len(recorded_result.notes)} notes")
 
     # 마우스 콜백은 창마다 하나뿐 → 허밍과 악기/버튼 둘에게 넘겨 주는 함수로 묶는다
     def on_mouse(event, x, y, flags, param):
@@ -220,7 +204,7 @@ def main():
                     current_mode = mode
                     print(f"[MODE] {current_mode}")
                     return
-                
+
         view._on_mouse(event, x, y, flags, param)
         instrument.handle_mouse(event, x, y, flags, param)
 
@@ -231,7 +215,7 @@ def main():
         if x1 <= x <= x2 and y1 <= y <= y2:
             exit_clicked = True
             return
-        
+
         # 자유연주 모드에서만 녹음 버튼 클릭 처리
         if current_mode == MODE_FREE_PLAY and record_button_bounds is not None:
             x1, y1, x2, y2 = record_button_bounds
@@ -247,15 +231,20 @@ def main():
     cv2.setMouseCallback(WINDOW, on_mouse)
 
     def on_played(midi):
-        """건반/현에서 음이 나왔을 때: 소리 → (REC 중이면 기록) / (커서가 있으면 띠에 삽입)"""
+        """건반/현에서 음이 나왔을 때: 소리 → (REC 중이면 기록) / ('+' 연주 삽입이 켜져 있으면 그 자리에 삽입)"""
         player.play_note(midi)
         if recorder.is_recording:
             recorder.add(midi)
-        elif view.cursor is not None and engine.state == READY:
-            new_idx = insert_played_note(editor, view.cursor, midi, note_range, scale)
+        elif (
+            view.play_insert_pos is not None
+            and engine.state == READY
+            and not editor.hum_inserting
+        ):
+            new_idx = insert_played_note(editor, view.play_insert_pos, midi, note_range, scale)
             if new_idx is not None:
-                view.cursor = new_idx
-                engine.message = f"Inserted {engine.notes[new_idx].name} after cursor (Z: undo)"
+                view.play_insert_pos = new_idx + 1
+                view.reveal_play_insert()
+                engine.message = f"Inserted {engine.notes[new_idx].name} at #{new_idx + 1}"
 
     try:
         while True:
@@ -267,19 +256,27 @@ def main():
             hand_data = tracker.process(frame)
             frame_w = frame.shape[1]
 
-            # 재생 중인 음 + 다음 음들 (자동 슬라이드·하이라이트용)
+            # 재생 중인 음 + 다음 음들 (자동 슬라이드·하이라이트용). 쉼(rest) 구간은 건반 표시 없음
             playing_index = engine.playing_index()
             notes = engine.notes
-            if playing_index is not None and 0 <= playing_index < len(notes):
+            if (
+                playing_index is not None
+                and 0 <= playing_index < len(notes)
+                and not getattr(notes[playing_index], "rest", False)
+            ):
                 midi = notes[playing_index].final_midi
-                upcoming = [n.final_midi for n in notes[playing_index + 1: playing_index + 7]]
+                upcoming = [
+                    n.final_midi for n in notes[playing_index + 1:]
+                    if not getattr(n, "rest", False)
+                ][:6]
             else:
                 midi, upcoming = None, []
 
-            
+            # 손동작 입력: 자유연주 모드이거나, '+' 메뉴의 연주 삽입이 켜져 있을 때
+            accept_hands = current_mode == MODE_FREE_PLAY or view.play_insert_pos is not None
+
             if selected_instrument == "piano":
-                # 자유연주 모드에서만 손동작 입력 처리
-                if current_mode == MODE_FREE_PLAY:
+                if accept_hands:
                     pressed_notes = []
                     if not piano.animation.is_sliding:
                         pressed_notes = piano_input.update(hand_data, piano)
@@ -288,8 +285,6 @@ def main():
                     for m in pressed_notes:
                         on_played(m)
 
-                # 모드 관계없이 자동 연주 위치 표시
-               
                 piano.follow_humming_note(midi, upcoming)
                 piano.highlight_humming_note(midi)
 
@@ -298,16 +293,13 @@ def main():
             else:
                 harp.update_side(body["center_x"] if body else None)
 
-                # 자유연주 모드에서만 손동작 입력 처리
-                if current_mode == MODE_FREE_PLAY:
+                if accept_hands:
                     for ev in harp_input.update(hand_data, harp, frame_w):
                         on_played(ev.midi)
 
-                # 모드 관계없이 자동 연주 위치 표시
                 harp.highlight_humming_note(midi)
 
                 frame = harp.draw(frame)
-
 
             # 허밍 UI는 악기·손 위에
             editor.update()
@@ -332,25 +324,15 @@ def main():
                 continue
             key = raw_key & 0xFF
 
-            if key == 27:                                   # ESC: 메뉴가 열려 있으면 메뉴만 닫기
+            if key == 27:                                   # ESC: 메뉴 → 연주 삽입 → 종료 순서로 닫기
                 if view.plus_menu_pos is not None:
                     view.close_plus_menu()
                     continue
+                if view.play_insert_pos is not None:
+                    view.stop_play_insert()
+                    continue
                 break
             if key == 13 and view.enter_pressed():          # '+' 메뉴 + Enter → 기본 도
-                continue
-
-            # ---- 직접 고르기 모드 ----
-            if editor.pick_at is not None:
-                if raw_key in UP_KEYS or key == ord("."):
-                    editor.pick_move(+1)
-                elif raw_key in DOWN_KEYS or key == ord(","):
-                    editor.pick_move(-1)
-                elif key == 13:
-                    editor.pick_confirm()
-                    view.hover = None
-                elif key in (ord("c"), ord("C")):
-                    editor.pick_cancel()
                 continue
 
             if raw_key in RIGHT_KEYS:
@@ -361,33 +343,10 @@ def main():
                     piano.start_slide(-1)
             elif key == ord(" "):
                 engine.toggle_play()
-            elif key in (ord("r"), ord("R")):
-                if recorder.is_recording:
-                    recorder.stop()
-                engine.reset()
-                editor.undo_stack.clear()
-                view.hover = None
-                view.cursor = None
-            elif key in (ord("j"), ord("J")):
-                engine.save(save_path)
-                engine.message = f"Saved {save_path}"
-            elif key in (ord("l"), ord("L")):
-                engine.load_json(save_path)
             elif raw_key in UP_KEYS and view.hover is not None:
                 editor.change_duration(view.hover, longer=True)
             elif raw_key in DOWN_KEYS and view.hover is not None:
                 editor.change_duration(view.hover, longer=False)
-            elif key in (ord("x"), ord("X")) and view.hover is not None:
-                editor.delete(view.hover)
-                view.hover = None
-            elif key in (ord("z"), ord("Z")):
-                editor.undo()
-                view.hover = None
-            elif key in (ord("i"), ord("I")):
-                editor.begin_hum_insert(insert_pos(view, engine, before=(key == ord("I"))))
-                view.hover = None
-            elif key in (ord("n"), ord("N")):
-                editor.begin_pick(insert_pos(view, engine, before=(key == ord("N"))))
 
     finally:
         engine.stop()
