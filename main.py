@@ -20,6 +20,44 @@ from audio.harp_player import HarpPlayer
 
 WINDOW = "Virtual Instrument"
 
+# 연주 모드
+MODE_FREE_PLAY = "free_play"
+MODE_HUMMING = "humming"
+
+
+def draw_mode_buttons(frame, current_mode):
+    """화면 왼쪽 위에 모드 선택 버튼을 표시한다."""
+    h, w, _ = frame.shape
+
+    buttons = {
+        MODE_FREE_PLAY: (w - 600, 80, w - 450, 120),
+        MODE_HUMMING: (w - 440, 80, w - 290, 120),
+    }
+
+    for mode, (x1, y1, x2, y2) in buttons.items():
+        if mode == current_mode:
+            color = (180, 100, 30)  # 선택된 모드
+        else:
+            color = (60, 60, 60)    # 선택되지 않은 모드
+
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, -1)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), WHITE, 2)
+
+        label = "FREE PLAY" if mode == MODE_FREE_PLAY else "HUMMING"
+        text_size = cv2.getTextSize(
+            label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2
+        )[0]
+
+        text_x = x1 + (x2 - x1 - text_size[0]) // 2
+        text_y = y1 + (y2 - y1 + text_size[1]) // 2
+
+        cv2.putText(
+            frame, label, (text_x, text_y),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.55, WHITE, 2
+        )
+
+    return buttons
+
 # waitKeyEx 방향키 코드: Windows 값 + Linux/Mac 값(65361~65364)
 LEFT_KEYS = (2424832, 65361)
 UP_KEYS = (2490368, 65362)
@@ -61,7 +99,7 @@ def insert_pos(view, engine, before):
 def draw_exit_button(frame):
     """화면 오른쪽 위에 Exit 버튼 표시"""
     h, w, _ = frame.shape
-    x1, y1, x2, y2 = w - 120, 20, w - 20, 60
+    x1, y1, x2, y2 = w - 120, 80, w - 20, 120
     cv2.rectangle(frame, (x1, y1), (x2, y2), (50, 50, 180), -1)
     cv2.rectangle(frame, (x1, y1), (x2, y2), WHITE, 2)
     cv2.putText(frame, "EXIT", (x1 + 20, y1 + 27), cv2.FONT_HERSHEY_SIMPLEX, 0.7, WHITE, 2)
@@ -71,7 +109,7 @@ def draw_exit_button(frame):
 def draw_record_button(frame, recorder):
     """EXIT 아래 녹음 버튼. 녹음 중이면 깜빡이는 빨간 점 + 상단 'REC 00:05 · 3 notes' 배너."""
     h, w, _ = frame.shape
-    cx, cy, r = w - 50, 100, 20
+    cx, cy, r = 36, h - 42, 22
 
     if recorder.is_recording:
         blink = int(time.perf_counter() * 2) % 2 == 0          # 0.5초 간격 깜빡임
@@ -104,6 +142,12 @@ def main():
     if selected_instrument is None:
         return False
 
+    # 현재 연주 모드 (기본값: 자유연주)
+    current_mode = MODE_FREE_PLAY
+
+    # 모드 버튼 위치
+    mode_button_bounds = {}
+
     camera = Camera()
     tracker = HandTracker()
     body_tracker = BodyTracker() if selected_instrument == "harp" else None
@@ -131,6 +175,7 @@ def main():
         on_add_pick=editor.begin_pick,          # '+' 메뉴 Enter → 기본 도, 방향키로 조절
         on_hum_insert=editor.begin_hum_insert,  # '+' 메뉴 [마이크]
         on_text_insert=editor.insert_text,      # '+' 메뉴 [T], 10음 제한
+        on_text_input=lambda text: editor.insert_text(len(editor.notes), text),
         on_delete=editor.delete,
         on_undo=editor.undo,
     )
@@ -144,38 +189,60 @@ def main():
         """REC 종료: 녹음한 음을 띠로. 띠가 이미 있으면 그 뒤에 이어 붙인다."""
         recorded = recorder.stop()
         print(f"[REC] stop: {len(recorded)} notes")
+
         if not recorded:
-            engine.message = "REC: nothing played"
+            print("[REC] nothing played")
             return
-        if engine.state == READY and engine.notes:
-            last = len(engine.notes) - 1
-            for d in recorded:
-                last = insert_played_note(editor, last, d["midi"], note_range, scale, d["duration_ms"])
-            engine.message = f"REC: {len(recorded)} notes appended"
-        else:
-            result = result_from_recorded(recorded, note_range, scale)
-            engine.load_result(result, f"REC: {len(result.notes)} notes. SPACE: play, hover: edit")
-        view.cursor = None
+
+        recorded_result = result_from_recorded(
+            recorded,
+            note_range,
+            scale
+        )
+
+        if recorded_result is not None:
+            success = engine.append_result(recorded_result)
+
+            if success:
+                print(
+                    f"[REC] appended to timeline: "
+                    f"{len(recorded_result.notes)} notes"
+                )
 
     # 마우스 콜백은 창마다 하나뿐 → 허밍과 악기/버튼 둘에게 넘겨 주는 함수로 묶는다
     def on_mouse(event, x, y, flags, param):
-        nonlocal exit_clicked
+        nonlocal exit_clicked, current_mode
+
+        if event == cv2.EVENT_LBUTTONDOWN:
+            # 모드 버튼 클릭 확인
+            for mode, (x1, y1, x2, y2) in mode_button_bounds.items():
+                if x1 <= x <= x2 and y1 <= y <= y2:
+                    current_mode = mode
+                    print(f"[MODE] {current_mode}")
+                    return
+                
         view._on_mouse(event, x, y, flags, param)
         instrument.handle_mouse(event, x, y, flags, param)
+
         if event != cv2.EVENT_LBUTTONDOWN:
             return
+
         x1, y1, x2, y2 = exit_button_bounds
         if x1 <= x <= x2 and y1 <= y <= y2:
             exit_clicked = True
             return
-        x1, y1, x2, y2 = record_button_bounds
-        if x1 <= x <= x2 and y1 <= y <= y2:
-            if recorder.is_recording:
-                finish_recording()
-            else:
-                recorder.start()
-                engine.message = "REC started - play the instrument, click STOP to finish"
-                print("[REC] start")
+        
+        # 자유연주 모드에서만 녹음 버튼 클릭 처리
+        if current_mode == MODE_FREE_PLAY and record_button_bounds is not None:
+            x1, y1, x2, y2 = record_button_bounds
+
+            if x1 <= x <= x2 and y1 <= y <= y2:
+                if recorder.is_recording:
+                    finish_recording()
+                else:
+                    recorder.start()
+                    engine.message = "REC started - play the instrument, click STOP to finish"
+                    print("[REC] start")
 
     cv2.setMouseCallback(WINDOW, on_mouse)
 
@@ -209,29 +276,52 @@ def main():
             else:
                 midi, upcoming = None, []
 
+            
             if selected_instrument == "piano":
-                pressed_notes = []
-                if not piano.animation.is_sliding:
-                    pressed_notes = piano_input.update(hand_data, piano)
-                    piano.highlight_notes(pressed_notes)
-                for m in pressed_notes:
-                    on_played(m)
+                # 자유연주 모드에서만 손동작 입력 처리
+                if current_mode == MODE_FREE_PLAY:
+                    pressed_notes = []
+                    if not piano.animation.is_sliding:
+                        pressed_notes = piano_input.update(hand_data, piano)
+                        piano.highlight_notes(pressed_notes)
+
+                    for m in pressed_notes:
+                        on_played(m)
+
+                # 모드 관계없이 자동 연주 위치 표시
+               
                 piano.follow_humming_note(midi, upcoming)
                 piano.highlight_humming_note(midi)
+
                 frame = piano.draw(frame)
+
             else:
                 harp.update_side(body["center_x"] if body else None)
-                for ev in harp_input.update(hand_data, harp, frame_w):
-                    on_played(ev.midi)
+
+                # 자유연주 모드에서만 손동작 입력 처리
+                if current_mode == MODE_FREE_PLAY:
+                    for ev in harp_input.update(hand_data, harp, frame_w):
+                        on_played(ev.midi)
+
+                # 모드 관계없이 자동 연주 위치 표시
                 harp.highlight_humming_note(midi)
+
                 frame = harp.draw(frame)
+
 
             # 허밍 UI는 악기·손 위에
             editor.update()
-            view.draw(frame)
+            view.draw(
+                frame,
+                show_humming_ui=(current_mode == MODE_HUMMING)
+            )
             editor.draw(frame, view)
+            mode_button_bounds = draw_mode_buttons(frame, current_mode)
             exit_button_bounds = draw_exit_button(frame)
-            record_button_bounds = draw_record_button(frame, recorder)
+            if current_mode == MODE_FREE_PLAY:
+                record_button_bounds = draw_record_button(frame, recorder)
+            else:
+                record_button_bounds = None
             cv2.imshow(WINDOW, frame)
 
             raw_key = cv2.waitKeyEx(1)

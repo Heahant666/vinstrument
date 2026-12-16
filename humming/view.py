@@ -197,17 +197,27 @@ class HummingView:
     # 전체 화면 그리기
     # --------------------------------------------------
 
-    def draw(self, frame):
+    def draw(self, frame, show_humming_ui=True):
         h, w = frame.shape[:2]
 
         self.engine.update()
+        # 현재 모드 저장
+        self.show_humming_ui = show_humming_ui
+
         self._handle_click()
 
-        self._draw_mic(frame, h)
-        self._draw_text_icon(frame, h)
+        # 허밍 모드에서만 마이크와 텍스트 입력 UI 표시
+        if show_humming_ui:
+            self._draw_mic(frame, h)
+            self._draw_text_icon(frame, h)
 
-        if self.engine.state == RECORDING:
-            self._draw_progress(frame, w, h)
+            if self.engine.state == RECORDING:
+                self._draw_progress(frame, w, h)
+        else:
+            self.mic_rect = (0, 0, 0, 0)
+            self.text_icon_rect = (0, 0, 0, 0)
+
+       
 
         if self.engine.state == READY and self.visible:
             self._draw_notes(frame, w)
@@ -966,19 +976,25 @@ class HummingView:
         # '+' 메뉴가 열려 있으면 메뉴 항목부터
         if self.plus_menu_pos is not None:
             pos = self.plus_menu_pos
+
+            # 허밍 모드에서만 허밍 삽입
             if _inside(self.menu_hum_rect, x, y):
                 self.close_plus_menu()
-                if callable(self.on_hum_insert):
+                if self.show_humming_ui and callable(self.on_hum_insert):
                     self.on_hum_insert(pos)
                 return
+
+            # 허밍 모드에서만 텍스트 삽입
             if _inside(self.menu_text_rect, x, y):
                 self.close_plus_menu()
-                text = self.prompt_text_dialog()
-                if text and text.strip() and callable(self.on_text_insert):
-                    self.on_text_insert(pos, text.strip())
+                if self.show_humming_ui:
+                    text = self.prompt_text_dialog()
+                    if text and text.strip() and callable(self.on_text_insert):
+                        self.on_text_insert(pos, text.strip())
                 return
+
             if not (_inside(self.add_end_rect, x, y) or _inside(self.add_after_rect, x, y)):
-                self.close_plus_menu()      # 다른 곳 클릭 → 메뉴만 닫고 그 클릭은 평소대로 처리
+                self.close_plus_menu()
 
         # 눈 아이콘: 띠 보이기/숨기기
         if _inside(self.eye_rect, x, y):
@@ -988,12 +1004,12 @@ class HummingView:
         if not self.visible and self.engine.state == READY:
             return                               # 숨긴 동안엔 마이크·텍스트 외 클릭 무시
         # 마이크 클릭
-        if _inside(self.mic_rect, x, y):
+        if self.show_humming_ui and _inside(self.mic_rect, x, y):
             self.engine.toggle_record()
             return
 
         # 텍스트 모드 아이콘 클릭
-        if _inside(self.text_icon_rect, x, y):
+        if self.show_humming_ui and _inside(self.text_icon_rect, x, y):
             text = self.prompt_text_dialog()
             if text and text.strip():
                 if callable(self.on_text_input):
