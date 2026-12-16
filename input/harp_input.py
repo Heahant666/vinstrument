@@ -14,6 +14,7 @@ from instruments.harp import Harp, PluckEvent, active_fingertips, segments_inter
 MAX_GAP_SEC = 0.15           # 손가락이 이보다 오래 안 보였다가 나타나면 이전 위치를 버린다(점프 오탐 방지)
 MAX_JUMP_RATIO = 0.25        # 한 프레임에 화면 너비의 25% 이상 움직였으면 추적 오류로 보고 무시
 FULL_VELOCITY_PX_S = 900.0   # 이 속도(픽셀/초) 이상이면 velocity 1.0
+MIN_PLUCK_SPEED_PX_S = 300.0 # 이보다 느리게 현을 지나가면 '손을 옮기는 중'으로 보고 튕기지 않는다
 
 
 class HarpInput:
@@ -44,7 +45,10 @@ class HarpInput:
             dist = math.hypot(cur[0] - px, cur[1] - py)
             if dist == 0 or dist > frame_width * MAX_JUMP_RATIO:
                 continue
-            velocity = min(1.0, (dist / dt) / FULL_VELOCITY_PX_S)
+            speed = dist / dt
+            if speed < MIN_PLUCK_SPEED_PX_S:
+                continue
+            velocity = min(1.0, speed / FULL_VELOCITY_PX_S)
 
             # 이전 위치 → 현재 위치 선분이 가로지른 현을 모두 튕김 (빠르게 쓸면 글리산도)
             for s in harp.strings:

@@ -22,6 +22,7 @@ MIN_DUR_MS = 80
 MAX_DUR_MS = None
 STEP = 1.25            # 길이 조절 배율: ] 는 ×1.25, [ 는 ÷1.25
 UNDO_LIMIT = 30
+TEXT_MAX_NOTES = 10    # '+' 메뉴 → 텍스트 삽입 시 음 개수 제한
 
 
 class NoteEditor:
@@ -136,7 +137,6 @@ class NoteEditor:
         return at
 
     # ---------- 직접 고르기 모드 ----------
-    # ---------- 직접 고르기 모드 ----------
     def begin_pick(self, at: int) -> bool:
         if not self._ready():
             return False
@@ -168,7 +168,46 @@ class NoteEditor:
         self.pick_at = None
         self.message = "Pick cancelled"
 
-    # ---------- 허밍으로 삽입 ----------
+    # ---------- 텍스트로 삽입 ('+' 메뉴 → T) ----------
+    def insert_text(self, at: int, text: str) -> bool:
+        """at 인덱스 앞에 텍스트(도,레,미 / C4,D4 ...)로 만든 음들을 끼워 넣는다. 최대 10음."""
+        if not self._ready():
+            return False
+        from .text_parser import build_result_from_text
+
+        res = build_result_from_text(
+            text, note_range=self._note_range(), default_octave=4,
+            sr=getattr(self.engine, "sr", 22050),
+        )
+        new = list(res.notes) if res is not None else []
+        if not new:
+            self.message = "No valid notes. Try: 도,레,미 / C4,D4,E4"
+            return False
+        if len(new) > TEXT_MAX_NOTES:
+            self.message = f"Text insert: max {TEXT_MAX_NOTES} notes (got {len(new)})"
+            return False
+
+        ns = self.notes
+        at = max(0, min(len(ns), at))
+        self._push()
+        offset = 0 if at == 0 else ns[at - 1].start_ms + ns[at - 1].duration_ms + GAP_MS
+        t0 = new[0].start_ms
+        for n in new:
+            n.start_ms = n.start_ms - t0 + offset
+            if not n.candidates:
+                n.candidates = self._candidates(n.midi)
+        end = new[-1].start_ms + new[-1].duration_ms + GAP_MS
+        tail = ns[at:]
+        if tail:
+            shift = end - tail[0].start_ms
+            for n in tail:
+                n.start_ms += shift
+        ns[:] = ns[:at] + new + tail
+        self._fix_total()
+        self.message = f"Inserted {len(new)} notes at #{at + 1}"
+        return True
+
+    # ---------- 허밍으로 삽입 ('+' 메뉴 → 마이크, 최대 15초) ----------
     def begin_hum_insert(self, at: int) -> bool:
         """녹음을 시작한다. 녹음이 끝나 분석되면 update()가 at 위치에 끼워 넣는다."""
         if not self._ready():

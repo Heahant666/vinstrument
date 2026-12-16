@@ -5,6 +5,10 @@ class Camera:
         # 웹캠 연결 (보통 기본 웹캠은 0번)
         self.cap = cv2.VideoCapture(camera_id)
 
+        # 1280x720 요청 (지원 안 하면 웹캠 기본값 유지). 하프 현 간격·손 인식 정확도가 올라간다
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+
         # 웹캠이 정상적으로 열렸는지 확인
         if not self.cap.isOpened():
             raise RuntimeError("웹캠을 열 수 없습니다.")
