@@ -46,7 +46,6 @@ class HummingEngine:
 
         # 새 녹음 시작
         self.player.stop()
-        self.result = None
         self.last_audio = None
 
         try:
@@ -68,14 +67,27 @@ class HummingEngine:
     def _finish(self) -> None:
         y = self.recorder.stop()
         self.last_audio = y
+
         if self.save_dir:
             Recorder.save_wav(os.path.join(self.save_dir, "last.wav"), y, self.sr)
-        self.result = analyze_audio(y, self.sr, self.note_range)
-        self.state = READY
-        n = len(self.result.notes)
-        unsure = sum(1 for x in self.result.notes if x.uncertain)
-        self.message = (f"{n} notes found ({unsure} to check). SPACE: play/stop, hover a note to fix"
-                        if n else "No notes found. Hum louder / closer to the mic")
+
+        new_result = analyze_audio(y, self.sr, self.note_range)
+
+        # 새 허밍 결과를 기존 음표 뒤에 추가
+        if new_result and new_result.notes:
+            self.append_result(new_result)
+            n = len(new_result.notes)
+            unsure = sum(1 for x in new_result.notes if x.uncertain)
+            self.message = (
+                f"{n} notes appended ({unsure} to check). "
+                "SPACE: play all"
+            )
+        else:
+            # 새 음표가 없어도 기존 음표는 유지
+            self.state = READY
+            self.message = (
+                "No notes found. Hum louder / closer to the mic"
+            )
 
     def reset(self) -> None:
         self.player.stop()
@@ -195,6 +207,49 @@ class HummingEngine:
         self.message = message or f"{len(result.notes)} notes loaded. SPACE: play/stop, hover to edit"
         if auto_play:
             self.play_all()
+        return True
+
+    def append_result(self, result: Optional[HummingResult]) -> bool:
+        """새 음표들을 기존 음표 목록의 마지막에 이어 붙인다."""
+        if result is None or not result.notes:
+            return False
+
+        from copy import deepcopy
+
+        # 기존 음표가 있다면 마지막 음표가 끝나는 시각을 구한다.
+        if self.result and self.result.notes:
+            offset = max(
+                n.start_ms + n.duration_ms
+                for n in self.result.notes
+            )
+            notes = self.result.notes
+        else:
+            offset = 0
+            notes = []
+
+        # 새 음표를 복사한 뒤 기존 음표의 끝에 이어 붙인다.
+        new_notes = deepcopy(result.notes)
+
+        for note in new_notes:
+            note.start_ms += offset
+
+        notes.extend(new_notes)
+
+        # 공통 결과 갱신
+        total_duration = max(
+            n.start_ms + n.duration_ms
+            for n in notes
+        )
+
+        self.result = HummingResult(
+            notes=notes,
+            sample_rate=self.sr,
+            duration_ms=total_duration
+        )
+
+        self.state = READY
+        self.message = f"{len(new_notes)} notes appended. SPACE: play all"
+
         return True
 
     def load_json(self, path: str) -> bool:
