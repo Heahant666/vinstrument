@@ -77,6 +77,12 @@ class PianoPlayer:
 
         return sound.astype(np.float32)
 
+    @staticmethod
+    def _note_midis(note):
+        """음표가 내는 모든 음 (화음이면 구성음 전체)"""
+        midis = getattr(note, "chord_midis", None)
+        return list(midis) if midis else [note.final_midi]
+
     # 여러 음을 실제 재생 시간에 맞춰 하나의 음파로 합성
     def render(self, notes):
 
@@ -104,16 +110,21 @@ class PianoPlayer:
 
             start = int(self.sr * note.start_ms / 1000)
 
-            sound = self.tone(
-                note.final_midi,
-                max(note.duration_ms, 150) + 300
-            )
+            # 화음은 구성음을 모두 같은 시각에 겹쳐 넣는다 (음량은 √개수로 나눠 균형)
+            midis = self._note_midis(note)
+            gain = 1.0 / np.sqrt(len(midis))
 
-            # 전체 버퍼 범위를 초과하지 않도록 길이 제한
-            sound = sound[:len(audio) - start]
+            for midi in midis:
+                sound = self.tone(
+                    midi,
+                    max(note.duration_ms, 150) + 300
+                ) * gain
 
-            # 해당 위치에 음파 합성
-            audio[start:start + len(sound)] += sound
+                # 전체 버퍼 범위를 초과하지 않도록 길이 제한
+                sound = sound[:len(audio) - start]
+
+                # 해당 위치에 음파 합성
+                audio[start:start + len(sound)] += sound
 
         # 음량 정규화
         peak = np.max(np.abs(audio))
@@ -161,6 +172,20 @@ class PianoPlayer:
         with self._lock:
             # 기존 음을 끊지 않고 새로운 음 추가
             self._active_notes.append((sound, 0))
+
+    # 화음 미리듣기: 여러 음을 동시에
+    def play_chord(self, midis, duration_ms=400):
+
+        midis = list(midis)
+        if not midis:
+            return
+
+        gain = 1.0 / np.sqrt(len(midis))
+        sounds = [self.tone(m, duration_ms + 300) * gain for m in midis]
+
+        with self._lock:
+            for sound in sounds:
+                self._active_notes.append((sound.astype(np.float32), 0))
 
     # 오디오 출력 콜백
     def _audio_callback(self, outdata, frames, time_info, status):

@@ -3,7 +3,7 @@ import sys
 import wave
 from typing import Tuple
 import numpy as np
-from .model import HummingResult
+from .model import HummingResult, fill_rests
 from .pitch import SR, preprocess, analyze_frames
 from .segmenter import segment
 from .candidates import attach_candidates
@@ -14,7 +14,10 @@ def analyze_audio(y: np.ndarray, sr: int = SR, note_range: Tuple[int, int] = (21
     fd = analyze_frames(y, sr)
     notes = segment(fd)
     attach_candidates(notes, note_range)
-    return HummingResult(notes, sr, int(len(y) / sr * 1000))
+    # 무음 구간은 빈 띠로 벌려 두지 않고, 다음 음 바로 앞에 붙은 쉼 음표로 바꾼다
+    notes = fill_rests(notes)
+    total = max((n.start_ms + n.duration_ms for n in notes), default=int(len(y) / sr * 1000))
+    return HummingResult(notes, sr, total)
 
 
 def load_wav(path: str):
@@ -30,6 +33,9 @@ def load_wav(path: str):
 def print_result(res: HummingResult) -> None:
     print(f"총 {len(res.notes)}개 음, 녹음 {res.duration_ms/1000:.1f}초")
     for i, n in enumerate(res.notes):
+        if n.rest:
+            print(f"{i:2d}. (쉼) {n.start_ms:5d}ms +{n.duration_ms:4d}ms")
+            continue
         alt = ", ".join(f"{c}" for c in n.candidates)
         flag = f"  !{','.join(n.flags)}" if n.flags else ""
         print(f"{i:2d}. {n.name:4s}({n.solfege}) midi={n.midi} 측정={n.midi_float:.2f} "

@@ -1,6 +1,13 @@
 """허밍 엔진의 창구. 화면(main.py / view.py)은 이 클래스만 다루면 된다.
 
 상태: idle(대기) → recording(녹음 중) → ready(분석 완료, 수정·재생 가능)
+
+악기 음역 맞춤 (fitter, humming/range_fit.py)
+  - set_fitter(RangeFitter)를 하면(하프) 허밍·텍스트·연주 녹음·불러오기로 들어오는 모든 음표를
+    현재 악기 현 범위로 옥타브 보정 + 현 스냅한 뒤 띠에 올린다
+  - fitter가 있으면 분석·텍스트 해석은 넓은 음역(input_range, 기본 A0~C8)으로 하고 보정은 fitter가 맡는다
+    (좁은 하프 범위로 먼저 잘라 버리면 음이름이 바뀌기 때문)
+  - 보정된 음표는 일반 음표와 똑같다 (표시·태그 없음). 재생·하이라이트·편집도 같은 코드가 처리한다
 """
 import os
 from typing import List, Optional, Tuple
@@ -13,21 +20,66 @@ from .preview import TonePlayer
 from .recorder import Recorder
 
 IDLE, RECORDING, READY = "idle", "recording", "ready"
+FULL_RANGE = (21, 108)
 
 
 class HummingEngine:
     def __init__(self, player=None, note_range: Tuple[int, int] = (21, 108),
                  sr: int = SR, min_sec: float = 0.0, max_sec: float = 15.0,
-                 save_dir: Optional[str] = "recordings"):
+                 save_dir: Optional[str] = "recordings", fitter=None):
         self.recorder = Recorder(sr, min_sec, max_sec)
         self.player = player or TonePlayer(sr)   # 나중에 피아노/하프 플레이어로 교체 가능
-        self.note_range = note_range
+        self.note_range = tuple(note_range)
         self.sr = sr
         self.save_dir = save_dir
         self.state = IDLE
         self.message = "Click the mic icon and hum (max 15 s)"
         self.result: Optional[HummingResult] = None
         self.last_audio: Optional[np.ndarray] = None
+        self.fitter = None
+        self.input_range: Tuple[int, int] = FULL_RANGE
+        if fitter is not None:
+            self.set_fitter(fitter)
+
+    # ---------- 악기 음역 맞춤 ----------
+    def set_fitter(self, fitter, note_range: Optional[Tuple[int, int]] = None) -> None:
+        """fitter(RangeFitter)를 걸면 note_range도 그 현 범위로 바뀐다. None이면 보정 끔(note_range는 인자대로)."""
+        self.fitter = fitter
+        if fitter is not None:
+            self.note_range = tuple(fitter.note_range)
+        elif note_range is not None:
+            self.note_range = tuple(note_range)
+
+    @property
+    def parse_range(self) -> Tuple[int, int]:
+        """분석·텍스트 해석에 쓸 음역. 보정이 켜져 있으면 넓게 받고 나중에 접는다."""
+        return self.input_range if self.fitter is not None else self.note_range
+
+    def fit_notes(self, notes: List[Note], prev_midi: Optional[int] = None) -> int:
+        """음표 묶음을 현재 악기 범위로 보정(제자리). 바뀐 음 개수."""
+        if self.fitter is None or not notes:
+            return 0
+        return self.fitter.fit(notes, prev_midi)
+
+    def fit_midi(self, midi: int, direction: int = 0) -> int:
+        if self.fitter is None:
+            lo, hi = self.note_range
+            return max(lo, min(hi, int(midi)))
+        return self.fitter.fit_midi(midi, direction)
+
+    def candidates_for(self, midi: int) -> List[int]:
+        if self.fitter is not None:
+            return self.fitter.neighbors(midi)
+        lo, hi = self.note_range
+        return [m for m in (midi + 1, midi - 1) if lo <= m <= hi]
+
+    def last_pitch(self, before: Optional[int] = None) -> Optional[int]:
+        """before 위치 앞(없으면 띠 끝)에서 가장 가까운 쉼이 아닌 음"""
+        ns = self.notes if before is None else self.notes[:max(0, before)]
+        for n in reversed(ns):
+            if not getattr(n, "rest", False):
+                return int(n.final_midi)
+        return None
 
     # ---------- 녹음 ----------
     def toggle_record(self) -> None:
@@ -71,9 +123,9 @@ class HummingEngine:
         if self.save_dir:
             Recorder.save_wav(os.path.join(self.save_dir, "last.wav"), y, self.sr)
 
-        new_result = analyze_audio(y, self.sr, self.note_range)
+        new_result = analyze_audio(y, self.sr, self.parse_range)
 
-        # 새 허밍 결과를 기존 음표 뒤에 추가
+        # 새 허밍 결과를 기존 음표 뒤에 추가 (append_result가 악기 범위 보정까지 한다)
         if new_result and new_result.notes:
             self.append_result(new_result)
             n = len(new_result.notes)
@@ -174,7 +226,7 @@ class HummingEngine:
 
         res = build_result_from_text(
             text,
-            note_range=self.note_range,
+            note_range=self.parse_range,
             default_octave=default_octave,
             sr=self.sr,
         )
@@ -182,6 +234,7 @@ class HummingEngine:
             self.message = "No valid notes. Try: 도,레,미 / 4도,도4 / C4"
             return False
 
+        self.fit_notes(res.notes)
         self.player.stop()
         self.result = res
         self.state = READY
@@ -198,6 +251,7 @@ class HummingEngine:
         if result is None or not result.notes:
             self.message = "No notes to load"
             return False
+        self.fit_notes(result.notes)
         self.player.stop()
         if self.recorder.is_recording:
             self.recorder.stop()
@@ -210,7 +264,7 @@ class HummingEngine:
         return True
 
     def append_result(self, result: Optional[HummingResult]) -> bool:
-        """새 음표들을 기존 음표 목록의 마지막에 이어 붙인다."""
+        """새 음표들을 기존 음표 목록의 마지막에 이어 붙인다. (악기 범위 보정은 새 음 묶음 단위로 한 번)"""
         if result is None or not result.notes:
             return False
 
@@ -227,8 +281,9 @@ class HummingEngine:
             offset = 0
             notes = []
 
-        # 새 음표를 복사한 뒤 기존 음표의 끝에 이어 붙인다.
+        # 새 음표를 복사한 뒤 악기 범위에 맞추고, 기존 음표의 끝에 이어 붙인다.
         new_notes = deepcopy(result.notes)
+        self.fit_notes(new_notes, self.last_pitch())
 
         for note in new_notes:
             note.start_ms += offset

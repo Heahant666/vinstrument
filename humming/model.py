@@ -22,7 +22,7 @@ def midi_to_solfege(midi: int) -> str:
 
 @dataclass
 class Note:
-    midi: int                 # 엔진이 1차로 판단한 음 (정수 MIDI 번호, C4 = 60)
+    midi: int                 # 엔진이 1차로 판단한 음 (정수 MIDI 번호, C4 = 60). 화음이면 근음(가장 낮은 음)
     midi_float: float         # 실제 측정된 음높이 (소수). 후보 계산의 근거
     start_ms: int             # 녹음 시작 기준 시작 시각
     duration_ms: int          # 음 길이
@@ -32,25 +32,45 @@ class Note:
     flags: List[str] = field(default_factory=list)       # "short", "unstable", "low_conf", "octave_jump", "borderline"
     octave_hint: int = 0      # +1 / -1 이면 한 옥타브 위/아래 후보 근거 있음
     rest: bool = False        # True면 쉼(무음) 구간: 띠에는 칸으로 보이지만 재생 시 소리를 내지 않는다
+    chord: List[int] = field(default_factory=list)       # 근음과 함께 동시에 울리는 다른 음들 (화음)
 
     @property
     def final_midi(self) -> int:
         return self.midi if self.selected is None else self.selected
 
     @property
+    def chord_midis(self) -> List[int]:
+        """이 칸에서 동시에 울리는 모든 음 (낮은 음부터). 쉼이면 빈 목록."""
+        if self.rest:
+            return []
+        return sorted(set([self.final_midi] + [int(m) for m in self.chord]))
+
+    @property
+    def is_chord(self) -> bool:
+        return len(self.chord_midis) > 1
+
+    @property
     def name(self) -> str:
-        return "Rest" if self.rest else midi_to_name(self.final_midi)
+        if self.rest:
+            return "Rest"
+        if self.is_chord:
+            return "+".join(midi_to_name(m) for m in self.chord_midis)
+        return midi_to_name(self.final_midi)
 
     @property
     def solfege(self) -> str:
-        return "쉼" if self.rest else midi_to_solfege(self.final_midi)
+        if self.rest:
+            return "쉼"
+        if self.is_chord:
+            return "+".join(midi_to_solfege(m) for m in self.chord_midis)
+        return midi_to_solfege(self.final_midi)
 
     @property
     def uncertain(self) -> bool:
         return (not self.rest) and len(self.flags) > 0
 
     def options(self) -> List[int]:
-        """화면에 보여 줄 3개: 원래 음 + 후보 2개 (쉼은 후보 없음)"""
+        """화면에 보여 줄 3개: 원래 음 + 후보 2개 (쉼은 후보 없음, 화음은 근음 기준)"""
         if self.rest:
             return []
         return [self.midi] + list(self.candidates)
@@ -114,7 +134,8 @@ class HummingResult:
         """악기 엔진(피아노·하프)에 넘기는 최종 데이터. 선택이 반영된 값만 담는다."""
         return [
             {"midi": n.final_midi, "name": n.name, "solfege": n.solfege,
-             "start_ms": n.start_ms, "duration_ms": n.duration_ms, "rest": n.rest}
+             "start_ms": n.start_ms, "duration_ms": n.duration_ms, "rest": n.rest,
+             "chord": n.chord_midis}
             for n in self.notes
         ]
 
