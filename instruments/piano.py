@@ -19,7 +19,7 @@ BLACK_NOTES = {0: 1, 1: 3, 3: 6, 4: 8, 5: 10}
 
 MIN_MIDI, MAX_MIDI = 21, 108     # A0 ~ C8 (표준 88건반)
 START_MIDI = 60                  # 처음 화면 왼쪽 끝 건반 (C4)
-VISIBLE_KEYS = 10                # 한 번에 보이는 흰 건반 수
+VISIBLE_KEYS = 7                # 한 번에 보이는 흰 건반 수
 OCTAVE_KEYS = 7                  # [←][→] 버튼 한 번 = 한 옥타브
 
 PRESSED_COLOR = T.TEAL           # 손가락으로 누른 건반
@@ -28,7 +28,7 @@ KEY_WHITE = (245, 245, 245)
 KEY_BLACK = (28, 28, 28)
 KEY_LINE = (80, 80, 80)
 
-KEYS_TOP_RATIO = 0.52
+KEYS_TOP_RATIO = 0.45
 ARROW_R = 24
 ARROW_GAP = 14
 SIDE_PAD = 16
