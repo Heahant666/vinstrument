@@ -7,9 +7,14 @@
   - 하프: 허밍·텍스트 음은 보정 없이 부른 그대로 띠에 들어간다. 재생 중에는 하프 창이 자동으로 따라가고,
           반음은 아래 자연음 현에 표시, 창 밖 음은 소리 + 화살표 쪽 표시
   - 하단: 상태 한 줄
+  - 게임: 레벨마다 현재 악기 음역 규칙에 맞춘 랜덤 정답 음표를 들려주고, 따라 친 음을 판정
 키: SPACE 재생/일시정지 · ←/→ 피아노 한 칸 · PgUp/PgDn 한 옥타브(피아노·하프) · Home/End 피아노 맨 아래/맨 위
-    ↑/↓ 호버한 음 길이 · d 하프 손가락 디버그 · ESC 메뉴/삽입 닫기, 없으면 종료
+    ↑/↓ 호버한 음 길이 · d 하프 디버그(손가락 + 얼굴 상자) · ESC 메뉴/삽입 닫기, 없으면 종료
+하프 좌/우 배치: 얼굴 위치를 인식해 사용자 반대편에 하프를 둔다 (AUTO)
+    위치전환 버튼 = 즉시 반대편 + 고정 / 고정 버튼 = 고정·해제 (해제하면 바로 AUTO)
+    위치전환 버튼 위 글자: AUTO(얼굴 인식 중) · no face(얼굴 못 찾음) · LOCKED(고정)
 """
+import random
 import time
 
 import cv2
@@ -18,7 +23,7 @@ from camera.camera import Camera
 from camera.hand_tracker import HandTracker
 from camera.body_tracker import BodyTracker
 from instruments.piano import Piano, MIN_MIDI, MAX_MIDI
-from instruments.harp import Harp, EXCLUDED_FINGERS
+from instruments.harp import Harp, EXCLUDED_FINGERS, SIDE_MIN_INTERVAL_SEC
 from humming.engine import HummingEngine, READY, RECORDING
 from humming.view import HummingView, PANEL_H
 from humming.editor import NoteEditor
@@ -36,6 +41,7 @@ WINDOW = "Virtual Instrument"
 START_INSTRUMENT = "piano"
 CHORD_WINDOW_SEC = 0.10          # 연주 삽입: 방금 넣은 칸과 이 시간 안이면 같은 화음
 FOLLOW_LOOKAHEAD = 6             # 자동 이동이 내다보는 다음 음 개수
+FACE_LOST_MSG_SEC = 3.0          # 하프 AUTO에서 얼굴을 이만큼 못 찾으면 안내 한 번
 
 LEFT_KEYS = (2424832, 65361)
 UP_KEYS = (2490368, 65362)
@@ -46,12 +52,27 @@ PAGEDOWN_KEYS = (2228224, 65366)
 HOME_KEYS = (2359296, 65360)
 END_KEYS = (2293760, 65367)
 
-# 게임 레벨별 정답 MIDI 음표
+# 게임 레벨별 출제 음표 개수
+# 피아노는 레벨별 음역을 사용하고, 하프는 모든 레벨에서 C4~B4만 사용한다.
 GAME_LEVELS = {
-    1: [60, 62, 64, 65],                   # 도 레 미 파
-    2: [60, 62, 64, 65, 67, 69],            # 도 레 미 파 솔 라
-    3: [60, 62, 64, 65, 67, 69, 71, 72],    # 도 레 미 파 솔 라 시 도
+    1: {"count": 3},  # 쉬움: 3개
+    2: {"count": 5},  # 보통: 5개
+    3: {"count": 5},  # 어려움: 5개
 }
+
+# MIDI 음정 클래스: 흰 건반(C, D, E, F, G, A, B) / 검은 건반(C#, D#, F#, G#, A#)
+WHITE_KEY_CLASSES = {0, 2, 4, 5, 7, 9, 11}
+BLACK_KEY_CLASSES = {1, 3, 6, 8, 10}
+
+# 피아노 난이도별 범위 (끝 MIDI 값은 포함하지 않음)
+PIANO_GAME_RANGES = {
+    1: (60, 72),  # C4~B4: 한 옥타브
+    2: (60, 84),  # C4~B5: 두 옥타브
+    3: (48, 84),  # C3~B5: 세 옥타브
+}
+
+# 하프는 난이도와 관계없이 C4~B4 한 옥타브만 사용
+HARP_GAME_RANGE = (60, 72)
 
 GAME_NOTE_DURATION = 500
 
@@ -71,6 +92,8 @@ class VirtualInstrumentApp:
         self.harp, self.harp_input = Harp(), HarpInput()
         self.recorder = FreeRecorder()
         self.harp_debug = False
+        self._face_seen = None           # 하프 자동 배치: 얼굴 인식 여부 (None = 아직 모름)
+        self._face_lost_t = None
 
         self.instrument_name = instrument
         self.player, self.note_range, self.scale = self._make_audio(instrument)
@@ -100,6 +123,7 @@ class VirtualInstrumentApp:
         self.game_level = 1
 
         self.game_played_notes = []
+        self.game_target_notes = []
         self.game_answered = False
         self.game_accuracy = 0.0
 
@@ -173,8 +197,13 @@ class VirtualInstrumentApp:
         self.instrument_name = name
 
         self._apply_engine_range()
-        if name == "harp" and self.body_tracker is None:
-            self.body_tracker = BodyTracker()
+        if name == "harp":
+            if self.body_tracker is None:
+                self.body_tracker = BodyTracker()
+            else:
+                self.body_tracker.reset()
+            self._face_seen = None
+            self._face_lost_t = None
         self._apply_tracker_mode()
         self.harp_input.reset()
         self.piano_input.finger_states.clear()
@@ -190,6 +219,68 @@ class VirtualInstrumentApp:
             self.pending_instrument = key
         elif key == "game":
             self.pending_game = True
+
+    # --------------------------------------------------
+    # 하프 좌/우 배치 (사용자 위치 자동 인식)
+    # --------------------------------------------------
+
+    def _harp_auto(self) -> bool:
+        return not self.harp.is_position_locked and self.harp.side_mode == "auto"
+
+    def _side_badge(self) -> str:
+        if self._harp_auto():
+            return "AUTO"
+        return "L" if self.harp.screen_side == "left" else "R"
+
+    def _side_caption(self):
+        if not self._harp_auto():
+            return "LOCKED", T.MUTED
+        if self._face_seen:
+            return "AUTO", T.TEAL
+        return "no face", T.AMBER
+
+    def _swap_harp_side(self):
+        """위치전환 버튼: 즉시 반대편으로 옮기고 고정 (자동 인식이 바로 되돌리지 않게)."""
+        harp = self.harp
+        harp.side_mode = "auto"
+        harp._set_side("left" if harp.screen_side == "right" else "right")
+        harp.is_position_locked = True
+        harp._side_vote = None
+        self.engine.message = f"Harp moved {harp.screen_side.upper()} (locked) - click the lock to return to AUTO"
+
+    def _toggle_harp_lock(self):
+        """고정 버튼: 고정/해제. 해제하면 바로 자동 인식(AUTO)으로 돌아간다."""
+        harp = self.harp
+        harp.side_mode = "auto"
+        harp.is_position_locked = not harp.is_position_locked
+        harp._side_vote = None
+        if harp.is_position_locked:
+            self.engine.message = "Harp side locked"
+        else:
+            harp._side_changed_at = time.perf_counter() - SIDE_MIN_INTERVAL_SEC
+            self._face_lost_t = None if self._face_seen else time.perf_counter()
+            self.engine.message = "Harp side AUTO - follows your position"
+
+    def _update_harp_side(self, frame, w):
+        """얼굴 위치 → harp.update_side. 손 뼈대를 그리기 전의 깨끗한 프레임으로 부른다."""
+        body = self.body_tracker.process(frame) if self.body_tracker is not None else None
+        x = body.get("center_x") if body and body.get("detected") else None
+        x = None if x is None else float(x)
+        now = time.perf_counter()
+        seen = x is not None
+        if seen != self._face_seen:
+            if seen:
+                if self._face_seen is False and self._harp_auto():
+                    self.engine.message = "Face found - harp follows your position"
+                self._face_lost_t = None
+            else:
+                self._face_lost_t = now
+            self._face_seen = seen
+        if (not seen and self._face_lost_t is not None and self._harp_auto()
+                and now - self._face_lost_t >= FACE_LOST_MSG_SEC):
+            self.engine.message = "No face found - face the camera (d: show face box)"
+            self._face_lost_t = None
+        self.harp.update_side(x, w)
 
     # --------------------------------------------------
     # 게임 관련 처리
@@ -218,13 +309,56 @@ class VirtualInstrumentApp:
 
         self.start_game_level(1)
 
+    def _generate_game_notes(self, level: int):
+        """현재 악기와 난이도 규칙에 맞춰 중복 없는 정답 MIDI 음표를 생성한다."""
+        count = GAME_LEVELS[level]["count"]
+
+        if self.instrument_name == "piano":
+            low, high = PIANO_GAME_RANGES[level]
+            available_midis = list(range(low, high))
+
+            white_keys = [m for m in available_midis if m % 12 in WHITE_KEY_CLASSES]
+
+            if level == 3:
+                # 피아노 3단계: 흰 건반 4개 + 검은 건반 정확히 1개
+                black_keys = [m for m in available_midis if m % 12 in BLACK_KEY_CLASSES]
+                if len(white_keys) < count - 1 or not black_keys:
+                    raise ValueError("피아노 3단계 음역에 필요한 건반이 부족합니다.")
+                selected = random.sample(white_keys, count - 1)
+                selected.append(random.choice(black_keys))
+                random.shuffle(selected)
+                return selected
+
+            # 피아노 1·2단계: 흰 건반만 출제
+            return random.sample(white_keys, count)
+
+        # 하프: 모든 난이도에서 C4~B4 한 옥타브 안에서만 출제.
+        # self.scale은 하프가 실제로 사용하는 음계이므로 해당 범위만 추린다.
+        low, high = HARP_GAME_RANGE
+        harp_scale = list(self.scale) if self.scale is not None else []
+        available_midis = sorted({
+            int(midi) for midi in harp_scale
+            if low <= int(midi) < high
+        })
+
+        # scale 정보가 비어 있거나 범위 안에 충분한 음이 없을 때의 안전한 기본 음계
+        if len(available_midis) < count:
+            available_midis = [m for m in range(low, high)
+                               if m % 12 in WHITE_KEY_CLASSES]
+
+        if len(available_midis) < count:
+            raise ValueError("하프 게임 음역에 출제할 수 있는 음표가 부족합니다.")
+
+        return random.sample(available_midis, count)
+
     def start_game_level(self, level: int) -> None:
-        """현재 레벨의 정답 음표를 기존 타임라인에 표시하고 재생한다."""
+        """현재 레벨의 랜덤 정답 음표를 기존 타임라인에 표시하고 재생한다."""
         self.game_played_notes = []
         self.game_answered = False
         self.game_accuracy = 0.0
 
-        midis = GAME_LEVELS[level]
+        midis = self._generate_game_notes(level)
+        self.game_target_notes = midis.copy()
 
         notes = [
             Note(
@@ -255,7 +389,8 @@ class VirtualInstrumentApp:
     # 게임모드 정답 판정
     # --------------------------------------------------
     def check_game_answer(self):
-        target = GAME_LEVELS[self.game_level]
+        # 이번 라운드 시작 시 생성한 정답을 사용한다.
+        target = self.game_target_notes
         played = self.game_played_notes
 
         correct = sum(
@@ -358,12 +493,14 @@ class VirtualInstrumentApp:
             dict(id="text", kind="text", group=0, on_click=self.view.open_text_input),
         ]
         if self.instrument_name == "harp":
+            side_cap, side_color = self._side_caption()
             buttons += [
-                dict(id="side", kind="side", group=1, badge=self.harp.side_label,
-                     active=self.harp.side_mode != "auto", on_click=self.harp.cycle_side_mode),
+                dict(id="side", kind="side", group=1, badge=self._side_badge(),
+                     active=False, on_click=self._swap_harp_side,
+                     caption=side_cap, caption_color=side_color),
                 dict(id="lock", kind="lock", group=1, active=self.harp.is_position_locked,
                      filled=self.harp.is_position_locked, accent=T.TEAL,
-                     on_click=self.harp.toggle_position_lock),
+                     on_click=self._toggle_harp_lock),
             ]
         return buttons
 
@@ -389,9 +526,10 @@ class VirtualInstrumentApp:
             if not self.game_answered:
                 self.game_played_notes.extend(midis)
 
-                target = GAME_LEVELS[self.game_level]
+                # 실제 이번 라운드에 생성된 정답 음표 개수만큼 입력했을 때 판정한다.
+                target_count = len(self.game_target_notes)
 
-                if len(self.game_played_notes) >= len(target):
+                if len(self.game_played_notes) >= target_count:
                     self.check_game_answer()
 
             return
@@ -505,6 +643,9 @@ class VirtualInstrumentApp:
                     break
                 h, w = frame.shape[:2]
 
+                # 하프: 얼굴 인식은 손 뼈대를 그리기 전의 깨끗한 프레임으로
+                if self.instrument_name == "harp":
+                    self._update_harp_side(frame, w)
                 hand_data = self.tracker.process(frame)
 
                 notes = self.engine.notes
@@ -525,14 +666,14 @@ class VirtualInstrumentApp:
                     self.piano.highlight_humming_note(playing_group)
                     frame = self.piano.draw(frame)
                 else:
-                    body = self.body_tracker.process(frame) if self.body_tracker else None
-                    self.harp.update_side(body["center_x"] if body else None)
                     events = self.harp_input.update(hand_data, self.harp, w)
                     self.on_played([ev.midi for ev in events])
                     self.harp.follow_humming_note(playing_group, upcoming)
                     self.harp.highlight_humming_note(playing_group)
                     frame = self.harp.draw(frame)
                     self.harp_input.draw(frame, self.harp, debug=self.harp_debug)
+                    if self.harp_debug and self.body_tracker is not None:
+                        self.body_tracker.draw(frame)
 
                 self.editor.update()
                 side, py = self.panel_layout(w, h)
