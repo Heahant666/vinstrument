@@ -1,362 +1,409 @@
-import cv2
+"""Virtual Instrument 메인 루프 (와이어프레임 레이아웃).
+
+  - 상단: 음 띠 바 + [전체삭제][되돌리기][가리기] | [≡ 메뉴 → Piano / Harp / Exit]
+  - 음표 생성 패널: [REC][허밍][텍스트] (+ 하프: [위치전환][고정])
+  - 메인: 피아노(88건반 A0~C8, 둥근 ←/→ + 미니맵) 또는 하프(12현 창, C1~G7, 양쪽 동그라미 화살표로 옥타브 이동)
+  - 하프: 손가락을 구부린 상태/구부리는 동작으로 현을 지날 때만 연주, 펴진 손가락은 단순 이동
+  - 하프: 허밍·텍스트 음은 보정 없이 부른 그대로 띠에 들어간다. 재생 중에는 하프 창이 자동으로 따라가고,
+          반음은 아래 자연음 현에 표시, 창 밖 음은 소리 + 화살표 쪽 표시
+  - 하단: 상태 한 줄
+키: SPACE 재생/일시정지 · ←/→ 피아노 한 칸 · PgUp/PgDn 한 옥타브(피아노·하프) · Home/End 피아노 맨 아래/맨 위
+    ↑/↓ 호버한 음 길이 · d 하프 손가락 디버그 · ESC 메뉴/삽입 닫기, 없으면 종료
+"""
 import time
-import numpy as np
+
+import cv2
 
 from camera.camera import Camera
 from camera.hand_tracker import HandTracker
 from camera.body_tracker import BodyTracker
 from instruments.piano import Piano, MIN_MIDI, MAX_MIDI
-from instruments.harp import Harp, HARP_NOTES, note_name_to_midi
-from humming.engine import HummingEngine, READY
-from humming.view import HummingView
+from instruments.harp import Harp, EXCLUDED_FINGERS
+from humming.engine import HummingEngine, READY, RECORDING
+from humming.view import HummingView, PANEL_H
 from humming.editor import NoteEditor
 from humming.live_notes import result_from_recorded
 from humming.free_recorder import FreeRecorder
-from humming.play_insert import insert_played_note
+from humming.play_insert import insert_played_note, add_chord_tones
 from input.piano_input import PianoInput
 from input.harp_input import HarpInput
 from audio.piano_player import PianoPlayer
 from audio.harp_player import HarpPlayer
+from ui import theme as T
 
 WINDOW = "Virtual Instrument"
+START_INSTRUMENT = "piano"
+CHORD_WINDOW_SEC = 0.10          # 연주 삽입: 방금 넣은 칸과 이 시간 안이면 같은 화음
+FOLLOW_LOOKAHEAD = 6             # 자동 이동이 내다보는 다음 음 개수
 
-# 연주 모드
-MODE_FREE_PLAY = "free_play"
-MODE_HUMMING = "humming"
-
-
-def draw_mode_buttons(frame, current_mode):
-    """화면 위쪽에 모드 선택 버튼을 표시한다."""
-    h, w, _ = frame.shape
-
-    buttons = {
-        MODE_FREE_PLAY: (w - 600, 80, w - 450, 120),
-        MODE_HUMMING: (w - 440, 80, w - 290, 120),
-    }
-
-    for mode, (x1, y1, x2, y2) in buttons.items():
-        if mode == current_mode:
-            color = (180, 100, 30)  # 선택된 모드
-        else:
-            color = (60, 60, 60)    # 선택되지 않은 모드
-
-        cv2.rectangle(frame, (x1, y1), (x2, y2), color, -1)
-        cv2.rectangle(frame, (x1, y1), (x2, y2), WHITE, 2)
-
-        label = "FREE PLAY" if mode == MODE_FREE_PLAY else "HUMMING"
-        text_size = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)[0]
-
-        text_x = x1 + (x2 - x1 - text_size[0]) // 2
-        text_y = y1 + (y2 - y1 + text_size[1]) // 2
-
-        cv2.putText(frame, label, (text_x, text_y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, WHITE, 2)
-
-    return buttons
-
-# waitKeyEx 방향키 코드: Windows 값 + Linux/Mac 값(65361~65364)
 LEFT_KEYS = (2424832, 65361)
 UP_KEYS = (2490368, 65362)
 RIGHT_KEYS = (2555904, 65363)
 DOWN_KEYS = (2621440, 65364)
-
-RED = (0, 0, 255)
-WHITE = (255, 255, 255)
-
-
-def select_instrument():
-    window = "Select Instrument"
-    while True:
-        frame = np.zeros((400, 700, 3), dtype=np.uint8)
-        cv2.putText(frame, "SELECT INSTRUMENT", (180, 100), cv2.FONT_HERSHEY_SIMPLEX, 1, WHITE, 2)
-        cv2.putText(frame, "1. Piano", (250, 200), cv2.FONT_HERSHEY_SIMPLEX, 1, WHITE, 2)
-        cv2.putText(frame, "2. Harp", (250, 270), cv2.FONT_HERSHEY_SIMPLEX, 1, WHITE, 2)
-        cv2.imshow(window, frame)
-        key = cv2.waitKey(1) & 0xFF
-        if key == ord("1"):
-            cv2.destroyWindow(window)
-            return "piano"
-        if key == ord("2"):
-            cv2.destroyWindow(window)
-            return "harp"
-        if key in (ord("q"), 27):
-            cv2.destroyAllWindows()
-            return None
+PAGEUP_KEYS = (2162688, 65365)
+PAGEDOWN_KEYS = (2228224, 65366)
+HOME_KEYS = (2359296, 65360)
+END_KEYS = (2293760, 65367)
 
 
-def draw_exit_button(frame):
-    """화면 오른쪽 위에 Exit 버튼 표시"""
-    h, w, _ = frame.shape
-    x1, y1, x2, y2 = w - 120, 80, w - 20, 120
-    cv2.rectangle(frame, (x1, y1), (x2, y2), (50, 50, 180), -1)
-    cv2.rectangle(frame, (x1, y1), (x2, y2), WHITE, 2)
-    cv2.putText(frame, "EXIT", (x1 + 20, y1 + 27), cv2.FONT_HERSHEY_SIMPLEX, 0.7, WHITE, 2)
-    return (x1, y1, x2, y2)
+def note_midis(note):
+    ms = getattr(note, "chord_midis", None)
+    return list(ms) if ms else [note.final_midi]
 
 
-def draw_record_button(frame, recorder):
-    """녹음 버튼. 녹음 중이면 깜빡이는 빨간 점 + 상단 'REC 00:05 · 3 notes' 배너."""
-    h, w, _ = frame.shape
-    cx, cy, r = 36, h - 42, 22
+class VirtualInstrumentApp:
+    def __init__(self, instrument: str = START_INSTRUMENT):
+        self.camera = Camera()
+        self.tracker = HandTracker()
+        self.body_tracker = BodyTracker() if instrument == "harp" else None
 
-    if recorder.is_recording:
-        blink = int(time.perf_counter() * 2) % 2 == 0          # 0.5초 간격 깜빡임
-        cv2.circle(frame, (cx, cy), r + 6, RED, 2)             # 바깥 테두리
-        cv2.circle(frame, (cx, cy), r, RED if blink else (0, 0, 120), -1)
-        cv2.putText(frame, "STOP", (cx - 22, cy + 42), cv2.FONT_HERSHEY_SIMPLEX, 0.5, RED, 2)
+        self.piano, self.piano_input = Piano(), PianoInput()
+        self.harp, self.harp_input = Harp(), HarpInput()
+        self.recorder = FreeRecorder()
+        self.harp_debug = False
 
-        # 상단 배너 (반투명 빨강)
-        text = f"REC  {int(recorder.elapsed_sec) // 60:02d}:{int(recorder.elapsed_sec) % 60:02d}   {recorder.count} notes"
-        (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)
-        bx1, by1 = (w - tw) // 2 - 24, 72
-        bx2, by2 = bx1 + tw + 48, by1 + th + 24
-        overlay = frame.copy()
-        cv2.rectangle(overlay, (bx1, by1), (bx2, by2), (0, 0, 160), -1)
-        cv2.addWeighted(overlay, 0.6, frame, 0.4, 0, frame)
-        cv2.rectangle(frame, (bx1, by1), (bx2, by2), RED, 2)
-        if blink:
-            cv2.circle(frame, (bx1 + 14, (by1 + by2) // 2), 6, RED, -1)
-        cv2.putText(frame, text, (bx1 + 28, by2 - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.7, WHITE, 2, cv2.LINE_AA)
-    else:
-        cv2.circle(frame, (cx, cy), r, (0, 0, 200), -1)
-        cv2.circle(frame, (cx, cy), r, WHITE, 2)
-        cv2.putText(frame, "REC", (cx - 16, cy + 42), cv2.FONT_HERSHEY_SIMPLEX, 0.5, WHITE, 1)
+        self.instrument_name = instrument
+        self.player, self.note_range, self.scale = self._make_audio(instrument)
+        self.engine = HummingEngine(player=self.player, min_sec=0, max_sec=15, note_range=self.note_range)
+        self.editor = NoteEditor(self.engine)
+        self.view = HummingView(
+            self.engine,
+            on_add_pick=self.editor.begin_pick,
+            on_hum_insert=self.editor.begin_hum_insert,
+            on_text_insert=self.editor.insert_text,
+            on_text_input=self._on_text_input,
+            on_delete=self.editor.delete,
+            on_undo=self.editor.undo,
+            on_clear_all=self.editor.clear_all,
+            on_menu=self.on_menu,
+        )
+        self.view.current_instrument = instrument
+        self._apply_engine_range()
+        self._apply_tracker_mode()
 
-    return (cx - r, cy - r, cx + r, cy + r)
+        self.running = True
+        self.pending_instrument = None
+        self.engine.message = self._mode_message(instrument)
+
+    # --------------------------------------------------
+    # 악기
+    # --------------------------------------------------
+
+    @property
+    def instrument(self):
+        return self.piano if self.instrument_name == "piano" else self.harp
+
+    def _make_audio(self, name):
+        if name == "piano":
+            return PianoPlayer(), (MIN_MIDI, MAX_MIDI), None
+        return HarpPlayer(), self.harp.note_range, self.harp.scale_midis
+
+    def _apply_engine_range(self):
+        """보정 없음: 엔진 음역 = 악기 전체 음역 (피아노 A0~C8 / 하프 C1~G7)."""
+        if hasattr(self.engine, "set_fitter"):
+            self.engine.set_fitter(None, note_range=self.note_range)
+        else:
+            self.engine.note_range = self.note_range
+
+    @staticmethod
+    def _mode_message(name):
+        if name == "harp":
+            return "Harp mode - bend fingers to pluck, side circles change octave"
+        return f"{name.capitalize()} mode"
+
+    def _apply_tracker_mode(self):
+        """하프: 새끼손가락 제외 + 옅은 손 표시(손끝 상태는 harp_input이 그림). 피아노: 기존 표시."""
+        if self.instrument_name == "harp":
+            self.tracker.inactive_fingers = set(EXCLUDED_FINGERS)
+            self.tracker.style = "subtle"
+        else:
+            self.tracker.inactive_fingers = set()
+            self.tracker.style = "default"
+
+    def set_instrument(self, name: str) -> None:
+        """≡ 메뉴에서 악기 전환. 음 띠는 그대로 두고 소리·입력·화면만 바꾼다 (음 보정 없음)."""
+        if name == self.instrument_name:
+            self.engine.message = self._mode_message(name)
+            return
+        if self.recorder.is_recording:
+            self.finish_recording()
+        if self.engine.state == RECORDING:
+            self.engine.toggle_record()
+        self.view.stop_play_insert(silent=True)
+        self.view.close_plus_menu()
+        self.engine.stop()
+
+        old = self.player
+        self.player, self.note_range, self.scale = self._make_audio(name)
+        self.engine.player = self.player
+        try:
+            old.close()
+        except Exception:
+            pass
+
+        self.instrument_name = name
+        self._apply_engine_range()
+        if name == "harp" and self.body_tracker is None:
+            self.body_tracker = BodyTracker()
+        self._apply_tracker_mode()
+        self.harp_input.reset()
+        self.piano_input.finger_states.clear()
+        self.piano.highlight_humming_note(None)
+        self.harp.highlight_humming_note(None)
+        self.harp.follow_humming_note(None)
+        self.view.current_instrument = name
+        self.engine.message = self._mode_message(name)
+
+    def on_menu(self, key: str) -> None:
+        if key == "exit":
+            self.running = False
+        elif key in ("piano", "harp"):
+            self.pending_instrument = key
+
+    # --------------------------------------------------
+    # 음표 생성
+    # --------------------------------------------------
+
+    def _on_text_input(self, text: str):
+        """띠가 있으면 맨 뒤에 삽입, 없으면 새 띠."""
+        self.editor.insert_text(len(self.editor.notes), text)
+
+    def finish_recording(self):
+        recorded = self.recorder.stop()
+        if not recorded:
+            self.engine.message = "Nothing played"
+            return
+        result = result_from_recorded(recorded, self.note_range, self.scale)
+        if result is not None and self.engine.append_result(result):
+            self.engine.message = f"REC: {len(result.notes)} notes added"
+
+    def toggle_rec(self):
+        if self.recorder.is_recording:
+            self.finish_recording()
+            return
+        if self.engine.state == RECORDING:
+            self.engine.message = "Stop humming first"
+            return
+        self.view.stop_play_insert(silent=True)
+        self.engine.stop()
+        self.recorder.start()
+        self.engine.message = "REC - play the instrument, click REC again to finish"
+
+    def panel_buttons(self):
+        rec_on = self.recorder.is_recording
+        hum_on = self.engine.state == RECORDING
+        if rec_on:
+            sec = int(self.recorder.elapsed_sec)
+            rec_cap = f"REC {sec // 60:02d}:{sec % 60:02d} . {self.recorder.count}"
+        else:
+            rec_cap = "REC"
+        buttons = [
+            dict(id="rec", kind="rec", active=rec_on, group=0, on_click=self.toggle_rec,
+                 caption=rec_cap, caption_color=T.DEEP_RED_BRIGHT if rec_on else T.MUTED),
+            dict(id="hum", kind="mic", active=hum_on, group=0, accent=T.DEEP_RED_BRIGHT,
+                 on_click=self.view.toggle_hum,
+                 caption=(f"HUM {self.engine.recorder.elapsed():.1f}/{self.engine.recorder.max_sec:.0f}s"
+                          if hum_on else None),
+                 caption_color=T.DEEP_RED_BRIGHT),
+            dict(id="text", kind="text", group=0, on_click=self.view.open_text_input),
+        ]
+        if self.instrument_name == "harp":
+            buttons += [
+                dict(id="side", kind="side", group=1, badge=self.harp.side_label,
+                     active=self.harp.side_mode != "auto", on_click=self.harp.cycle_side_mode),
+                dict(id="lock", kind="lock", group=1, active=self.harp.is_position_locked,
+                     filled=self.harp.is_position_locked, accent=T.TEAL,
+                     on_click=self.harp.toggle_position_lock),
+            ]
+        return buttons
+
+    def panel_layout(self, w, h):
+        if self.instrument_name == "piano":
+            return "left", self.piano.keys_top(h) - 18 - PANEL_H
+        side = "left" if self.harp.screen_side == "right" else "right"
+        return side, h - T.STATUS_H - 12 - PANEL_H
+
+    # --------------------------------------------------
+    # 연주 입력
+    # --------------------------------------------------
+
+    def on_played(self, midis):
+        midis = [int(m) for m in midis]
+        if not midis:
+            return
+        for m in midis:
+            self.player.play_note(m)
+
+        if self.recorder.is_recording:
+            for m in midis:
+                self.recorder.add(m)
+            return
+
+        view, engine, editor = self.view, self.engine, self.editor
+        if view.play_insert_pos is None or engine.state != READY or editor.hum_inserting:
+            return
+
+        now = time.perf_counter()
+        last_idx = view.play_insert_last_idx
+        if (last_idx is not None and 0 <= last_idx < len(engine.notes)
+                and now - view.play_insert_last_time <= CHORD_WINDOW_SEC):
+            if add_chord_tones(editor, last_idx, midis, self.note_range, self.scale):
+                view.on_play_inserted(last_idx, chord_merge=True)
+                engine.message = f"Chord {engine.notes[last_idx].name} at #{last_idx + 1}"
+            return
+
+        new_idx = insert_played_note(editor, view.play_insert_pos, midis[0],
+                                     self.note_range, self.scale, chord=midis[1:])
+        if new_idx is not None:
+            view.on_play_inserted(new_idx)
+            engine.message = f"Inserted {engine.notes[new_idx].name} at #{new_idx + 1}"
+
+    # --------------------------------------------------
+    # 마우스 · 키
+    # --------------------------------------------------
+
+    def on_mouse(self, event, x, y, flags, param):
+        menu_was_open = self.view.menu_open
+        self.view._on_mouse(event, x, y, flags, param)
+        if menu_was_open and event == cv2.EVENT_LBUTTONDOWN:
+            return
+        self.instrument.handle_mouse(event, x, y, flags, param)
+
+    def handle_key(self, raw_key):
+        key = raw_key & 0xFF
+        view = self.view
+        is_piano = self.instrument_name == "piano"
+
+        if raw_key in RIGHT_KEYS:
+            if is_piano:
+                self.piano.start_slide(1)
+            return
+        if raw_key in LEFT_KEYS:
+            if is_piano:
+                self.piano.start_slide(-1)
+            return
+        if raw_key in PAGEUP_KEYS:
+            if is_piano:
+                self.piano.change_octave(1)
+            else:
+                self.harp.shift_octave(1, manual=True)
+            return
+        if raw_key in PAGEDOWN_KEYS:
+            if is_piano:
+                self.piano.change_octave(-1)
+            else:
+                self.harp.shift_octave(-1, manual=True)
+            return
+        if raw_key in HOME_KEYS:
+            if is_piano:
+                self.piano.jump_to_lowest()
+            return
+        if raw_key in END_KEYS:
+            if is_piano:
+                self.piano.jump_to_highest()
+            return
+        if raw_key in UP_KEYS:
+            if view.hover is not None:
+                self.editor.change_duration(view.hover, longer=True)
+            return
+        if raw_key in DOWN_KEYS:
+            if view.hover is not None:
+                self.editor.change_duration(view.hover, longer=False)
+            return
+
+        if key == 27:
+            if view.menu_open:
+                view.menu_open = False
+            elif view.plus_menu_pos is not None:
+                view.close_plus_menu()
+            elif view.play_insert_pos is not None:
+                view.stop_play_insert()
+            else:
+                self.running = False
+        elif key == ord(" "):
+            view.stop_play_insert(silent=True)
+            self.engine.toggle_play()
+        elif key in (ord("d"), ord("D")) and not is_piano:
+            self.harp_debug = not self.harp_debug
+            self.engine.message = "Finger debug ON" if self.harp_debug else "Finger debug OFF"
+
+    # --------------------------------------------------
+    # 루프
+    # --------------------------------------------------
+
+    def run(self):
+        cv2.namedWindow(WINDOW)
+        cv2.setMouseCallback(WINDOW, self.on_mouse)
+        try:
+            while self.running:
+                frame = self.camera.get_frame()
+                if frame is None:
+                    break
+                h, w = frame.shape[:2]
+
+                hand_data = self.tracker.process(frame)
+
+                notes = self.engine.notes
+                idx = self.engine.playing_index()
+                if idx is not None and 0 <= idx < len(notes) and not getattr(notes[idx], "rest", False):
+                    playing_group = note_midis(notes[idx])
+                    upcoming = [note_midis(n) for n in notes[idx + 1:]
+                                if not getattr(n, "rest", False)][:FOLLOW_LOOKAHEAD]
+                else:
+                    playing_group, upcoming = None, []
+
+                if self.instrument_name == "piano":
+                    if not self.piano.animation.is_sliding:
+                        pressed = self.piano_input.update(hand_data, self.piano)
+                        self.piano.highlight_notes(pressed)
+                        self.on_played(pressed)
+                    self.piano.follow_humming_note(playing_group, upcoming)
+                    self.piano.highlight_humming_note(playing_group)
+                    frame = self.piano.draw(frame)
+                else:
+                    body = self.body_tracker.process(frame) if self.body_tracker else None
+                    self.harp.update_side(body["center_x"] if body else None)
+                    events = self.harp_input.update(hand_data, self.harp, w)
+                    self.on_played([ev.midi for ev in events])
+                    self.harp.follow_humming_note(playing_group, upcoming)
+                    self.harp.highlight_humming_note(playing_group)
+                    frame = self.harp.draw(frame)
+                    self.harp_input.draw(frame, self.harp, debug=self.harp_debug)
+
+                self.editor.update()
+                side, py = self.panel_layout(w, h)
+                self.view.set_panel(self.panel_buttons(), side, py)
+                self.view.draw(frame)
+                self.editor.draw(frame, self.view)
+                cv2.imshow(WINDOW, frame)
+
+                if self.pending_instrument:
+                    name, self.pending_instrument = self.pending_instrument, None
+                    self.set_instrument(name)
+
+                raw_key = cv2.waitKeyEx(1)
+                if raw_key != -1:
+                    self.handle_key(raw_key)
+        finally:
+            self.close()
+
+    def close(self):
+        for fn in (self.engine.stop, self.player.close, self.camera.release, self.tracker.close):
+            try:
+                fn()
+            except Exception:
+                pass
+        if self.body_tracker is not None and hasattr(self.body_tracker, "close"):
+            try:
+                self.body_tracker.close()
+            except Exception:
+                pass
+        cv2.destroyAllWindows()
 
 
 def main():
-    selected_instrument = select_instrument()
-    if selected_instrument is None:
-        return False
-
-    # 현재 연주 모드 (기본값: 자유연주)
-    current_mode = MODE_FREE_PLAY
-
-    # 모드 버튼 위치
-    mode_button_bounds = {}
-
-    camera = Camera()
-    tracker = HandTracker()
-    body_tracker = BodyTracker() if selected_instrument == "harp" else None
-
-    piano, piano_input = Piano(), PianoInput()
-    harp, harp_input = Harp(), HarpInput()
-    instrument = piano if selected_instrument == "piano" else harp
-
-    # 악기별 소리 + 후보 음 목록(scale) + 저장 파일 (피아노/하프 데이터는 분리 유지)
-    if selected_instrument == "piano":
-        player = PianoPlayer()
-        note_range = (MIN_MIDI, MAX_MIDI)
-        scale = None                                             # 후보 = 반음 위·아래
-    else:
-        player = HarpPlayer()
-        note_range = harp.note_range
-        scale = [note_name_to_midi(n) for n in HARP_NOTES]       # 후보 = 이웃 현
-
-    engine = HummingEngine(player=player, min_sec=0, max_sec=15, note_range=note_range)
-    editor = NoteEditor(engine)
-    recorder = FreeRecorder()
-    view = HummingView(
-        engine,
-        on_add_pick=editor.begin_pick,
-        on_hum_insert=editor.begin_hum_insert,
-        on_text_insert=editor.insert_text,
-        on_text_input=lambda text: (
-            editor.insert_text(len(editor.notes), text)
-            if editor.notes
-            else engine.set_notes_from_text(text, auto_play=True)
-        ),
-        on_delete=editor.delete,
-        on_undo=editor.undo,
-        on_clear_all=editor.clear_all,          # 전체 삭제 버튼 (되돌리기로 복구 가능)
-    )
-
-    exit_button_bounds = (0, 0, 0, 0)
-    record_button_bounds = (0, 0, 0, 0)
-    exit_clicked = False
-    cv2.namedWindow(WINDOW)
-
-    def finish_recording():
-        """REC 종료: 녹음한 음을 띠로. 띠가 이미 있으면 그 뒤에 이어 붙인다."""
-        recorded = recorder.stop()
-        print(f"[REC] stop: {len(recorded)} notes")
-
-        if not recorded:
-            print("[REC] nothing played")
-            return
-
-        recorded_result = result_from_recorded(recorded, note_range, scale)
-
-        if recorded_result is not None:
-            success = engine.append_result(recorded_result)
-
-            if success:
-                print(f"[REC] appended to timeline: {len(recorded_result.notes)} notes")
-
-    # 마우스 콜백은 창마다 하나뿐 → 허밍과 악기/버튼 둘에게 넘겨 주는 함수로 묶는다
-    def on_mouse(event, x, y, flags, param):
-        nonlocal exit_clicked, current_mode
-
-        if event == cv2.EVENT_LBUTTONDOWN:
-            # 모드 버튼 클릭 확인
-            for mode, (x1, y1, x2, y2) in mode_button_bounds.items():
-                if x1 <= x <= x2 and y1 <= y <= y2:
-                    current_mode = mode
-                    print(f"[MODE] {current_mode}")
-                    return
-
-        view._on_mouse(event, x, y, flags, param)
-        instrument.handle_mouse(event, x, y, flags, param)
-
-        if event != cv2.EVENT_LBUTTONDOWN:
-            return
-
-        x1, y1, x2, y2 = exit_button_bounds
-        if x1 <= x <= x2 and y1 <= y <= y2:
-            exit_clicked = True
-            return
-
-        # 자유연주 모드에서만 녹음 버튼 클릭 처리
-        if current_mode == MODE_FREE_PLAY and record_button_bounds is not None:
-            x1, y1, x2, y2 = record_button_bounds
-
-            if x1 <= x <= x2 and y1 <= y <= y2:
-                if recorder.is_recording:
-                    finish_recording()
-                else:
-                    recorder.start()
-                    engine.message = "REC started - play the instrument, click STOP to finish"
-                    print("[REC] start")
-
-    cv2.setMouseCallback(WINDOW, on_mouse)
-
-    def on_played(midi):
-        """건반/현에서 음이 나왔을 때: 소리 → (REC 중이면 기록) / ('+' 연주 삽입이 켜져 있으면 그 자리에 삽입)"""
-        player.play_note(midi)
-        if recorder.is_recording:
-            recorder.add(midi)
-        elif (
-            view.play_insert_pos is not None
-            and engine.state == READY
-            and not editor.hum_inserting
-        ):
-            new_idx = insert_played_note(editor, view.play_insert_pos, midi, note_range, scale)
-            if new_idx is not None:
-                view.play_insert_pos = new_idx + 1
-                view.reveal_play_insert()
-                engine.message = f"Inserted {engine.notes[new_idx].name} at #{new_idx + 1}"
-
-    try:
-        while True:
-            frame = camera.get_frame()
-            if frame is None:
-                break
-
-            body = body_tracker.process(frame) if body_tracker else None
-            hand_data = tracker.process(frame)
-            frame_w = frame.shape[1]
-
-            # 재생 중인 음 + 다음 음들 (자동 슬라이드·하이라이트용). 쉼(rest) 구간은 건반 표시 없음
-            playing_index = engine.playing_index()
-            notes = engine.notes
-            if (
-                playing_index is not None
-                and 0 <= playing_index < len(notes)
-                and not getattr(notes[playing_index], "rest", False)
-            ):
-                midi = notes[playing_index].final_midi
-                upcoming = [
-                    n.final_midi for n in notes[playing_index + 1:]
-                    if not getattr(n, "rest", False)
-                ][:6]
-            else:
-                midi, upcoming = None, []
-
-            # 손동작 입력: 자유연주 모드이거나, '+' 메뉴의 연주 삽입이 켜져 있을 때
-            accept_hands = current_mode == MODE_FREE_PLAY or view.play_insert_pos is not None
-
-            if selected_instrument == "piano":
-                if accept_hands:
-                    pressed_notes = []
-                    if not piano.animation.is_sliding:
-                        pressed_notes = piano_input.update(hand_data, piano)
-                        piano.highlight_notes(pressed_notes)
-
-                    for m in pressed_notes:
-                        on_played(m)
-
-                piano.follow_humming_note(midi, upcoming)
-                piano.highlight_humming_note(midi)
-
-                frame = piano.draw(frame)
-
-            else:
-                harp.update_side(body["center_x"] if body else None)
-
-                if accept_hands:
-                    for ev in harp_input.update(hand_data, harp, frame_w):
-                        on_played(ev.midi)
-
-                harp.highlight_humming_note(midi)
-
-                frame = harp.draw(frame)
-
-            # 허밍 UI는 악기·손 위에
-            editor.update()
-            view.draw(
-                frame,
-                show_humming_ui=(current_mode == MODE_HUMMING)
-            )
-            editor.draw(frame, view)
-            mode_button_bounds = draw_mode_buttons(frame, current_mode)
-            exit_button_bounds = draw_exit_button(frame)
-            if current_mode == MODE_FREE_PLAY:
-                record_button_bounds = draw_record_button(frame, recorder)
-            else:
-                record_button_bounds = None
-            cv2.imshow(WINDOW, frame)
-
-            raw_key = cv2.waitKeyEx(1)
-            if exit_clicked:
-                exit_clicked = False
-                break
-            if raw_key == -1:
-                continue
-            key = raw_key & 0xFF
-
-            if key == 27:                                   # ESC: 메뉴 → 연주 삽입 → 종료 순서로 닫기
-                if view.plus_menu_pos is not None:
-                    view.close_plus_menu()
-                    continue
-                if view.play_insert_pos is not None:
-                    view.stop_play_insert()
-                    continue
-                break
-            if key == 13 and view.enter_pressed():          # '+' 메뉴 + Enter → 기본 도
-                continue
-
-            if raw_key in RIGHT_KEYS:
-                if selected_instrument == "piano":
-                    piano.start_slide(1)
-            elif raw_key in LEFT_KEYS:
-                if selected_instrument == "piano":
-                    piano.start_slide(-1)
-            elif key == ord(" "):
-                engine.toggle_play()
-            elif raw_key in UP_KEYS and view.hover is not None:
-                editor.change_duration(view.hover, longer=True)
-            elif raw_key in DOWN_KEYS and view.hover is not None:
-                editor.change_duration(view.hover, longer=False)
-
-    finally:
-        engine.stop()
-        player.close()
-        camera.release()
-        tracker.close()
-        cv2.destroyAllWindows()
-    return True
+    VirtualInstrumentApp(START_INSTRUMENT).run()
 
 
 if __name__ == "__main__":
-    while main():
-        pass
+    main()

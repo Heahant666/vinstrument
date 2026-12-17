@@ -1,10 +1,10 @@
 """추출한 음을 들려주는 기본 미리듣기(합성음).
 
-나중에 피아노·하프 모듈이 완성되면 같은 메서드 이름(play_note / play_sequence / stop)을
+나중에 피아노·하프 모듈이 완성되면 같은 메서드 이름(play_note / play_chord / play_sequence / stop)을
 가진 객체를 HummingEngine(player=...)에 넣어 주면 그대로 교체된다.
 """
 import time
-from typing import List, Optional
+from typing import List, Optional, Sequence
 import numpy as np
 import sounddevice as sd
 
@@ -24,8 +24,14 @@ def tone(midi: int, duration_ms: int, sr: int = SR) -> np.ndarray:
     return (y * env * 0.3).astype(np.float32)
 
 
+def _note_midis(n) -> List[int]:
+    ms = getattr(n, "chord_midis", None)
+    return list(ms) if ms else [n.final_midi]
+
+
 def render(notes: List[Note], sr: int = SR) -> np.ndarray:
-    """음 목록을 실제 타이밍대로 한 버퍼에 섞는다. 쉼(rest) 음표는 시간만 차지하고 소리는 넣지 않는다."""
+    """음 목록을 실제 타이밍대로 한 버퍼에 섞는다.
+    쉼(rest)은 시간만 차지하고, 화음은 구성음을 모두 같은 시각에 겹쳐 넣는다."""
     if not notes:
         return np.zeros(sr // 2, dtype=np.float32)
     total_ms = max(n.start_ms + n.duration_ms for n in notes) + 800
@@ -34,9 +40,12 @@ def render(notes: List[Note], sr: int = SR) -> np.ndarray:
         if getattr(n, "rest", False):
             continue
         s = int(sr * n.start_ms / 1000)
-        seg = tone(n.final_midi, max(n.duration_ms, 150) + 300, sr)
-        seg = seg[: len(buf) - s]
-        buf[s : s + len(seg)] += seg
+        midis = _note_midis(n)
+        gain = 1.0 / np.sqrt(len(midis))
+        for m in midis:
+            seg = tone(m, max(n.duration_ms, 150) + 300, sr) * gain
+            seg = seg[: len(buf) - s]
+            buf[s : s + len(seg)] += seg
     peak = np.abs(buf).max()
     return buf / peak * 0.8 if peak > 0 else buf
 
@@ -92,6 +101,19 @@ class TonePlayer:
         """음표 하나 미리듣기. 진행 중인 전체 재생은 종료한다."""
         self.stop()
         sd.play(tone(midi, duration_ms + 300, self.sr), self.sr)
+
+    def play_chord(self, midis: Sequence[int], duration_ms: int = 400) -> None:
+        """여러 음을 동시에 미리듣기 (화음)."""
+        midis = list(midis)
+        if not midis:
+            return
+        self.stop()
+        segs = [tone(m, duration_ms + 300, self.sr) for m in midis]
+        mix = np.sum(segs, axis=0) / np.sqrt(len(segs))
+        peak = np.abs(mix).max()
+        if peak > 0.95:
+            mix = mix / peak * 0.95
+        sd.play(mix.astype(np.float32), self.sr)
 
     def play_sequence(self, notes: List[Note]) -> None:
         """전체 음을 처음부터 재생한다."""
@@ -169,7 +191,8 @@ class TonePlayer:
 
 if __name__ == "__main__":
     p = TonePlayer()
-    demo = [Note(60, 60.0, 0, 400, 1.0), Note(64, 64.0, 450, 400, 1.0), Note(67, 67.0, 900, 700, 1.0)]
+    demo = [Note(60, 60.0, 0, 400, 1.0), Note(64, 64.0, 450, 400, 1.0),
+            Note(60, 60.0, 900, 700, 1.0, chord=[64, 67])]
     p.play_sequence(demo)
-    print("도·미·솔이 들리면 통과")
+    print("도·미 다음 도미솔 화음이 들리면 통과")
     sd.wait()
