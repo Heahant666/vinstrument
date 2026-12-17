@@ -55,7 +55,12 @@ PANEL_PAD_X = 12
 PANEL_PAD_Y = 9
 PANEL_H = 2 * PANEL_BTN_R + 2 * PANEL_PAD_Y
 
-MENU_ITEMS = (("piano", "Piano"), ("harp", "Harp"), ("exit", "Exit"))
+MENU_ITEMS = (
+    ("piano", "Piano"),
+    ("harp", "Harp"),
+    ("game", "Game Mode"),
+    ("exit", "Exit"),
+)
 MENU_W = 150
 MENU_ITEM_H = 34
 
@@ -109,6 +114,17 @@ class HummingView:
         self.on_text_insert = on_text_insert
         self.on_clear_all = on_clear_all
         self.on_menu = on_menu
+
+        # 게임 결과 패널
+        self.game_result = None
+        self.game_accuracy = 0.0
+        self.game_level = 1
+
+        self.on_game_next = None
+        self.on_game_retry = None
+        self.on_game_exit = None
+
+        self.game_button_rects = []
 
         self.current_instrument = "piano"
 
@@ -206,6 +222,25 @@ class HummingView:
         self.panel_side = side
         self.panel_y = int(y)
 
+    def set_game_result(
+        self,
+        result=None,
+        accuracy=0.0,
+        level=1,
+        on_next=None,
+        on_retry=None,
+        on_exit=None,
+    ):
+        """게임 결과 패널 상태 설정"""
+
+        self.game_result = result
+        self.game_accuracy = accuracy
+        self.game_level = level
+
+        self.on_game_next = on_next
+        self.on_game_retry = on_retry
+        self.on_game_exit = on_exit
+
     # --------------------------------------------------
     # 마우스
     # --------------------------------------------------
@@ -274,6 +309,10 @@ class HummingView:
         self._draw_panel(frame)
         self._draw_menu(frame)
         self._draw_status(frame, w, h)
+
+        # 게임 결과 패널은 모든 UI 위에 표시
+        self._draw_game_result(frame)
+
         self._hover_zone = self._build_hover_zone() if self.visible else None
         return frame
 
@@ -669,6 +708,103 @@ class HummingView:
         T.glass(frame, (T.SIDE_MARGIN, y1, w - T.SIDE_MARGIN, h - 4), radius=8, alpha=0.6, border=None)
         T.text(frame, T.fit_text(msg, w - 2 * T.SIDE_MARGIN - 24, 0.45),
                (T.SIDE_MARGIN + 12, h - 11), 0.45, T.MUTED)
+        
+    # --------------------------------------------------
+    # 게임 결과 표시
+    # --------------------------------------------------
+
+    def _draw_game_result(self, frame):
+        self.game_button_rects = []
+
+        if self.game_result is None:
+            return
+
+        h, w = frame.shape[:2]
+
+        # 화면 전체 어둡게 처리
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (0, 0), (w, h), (0, 0, 0), -1)
+        cv2.addWeighted(overlay, 0.55, frame, 0.45, 0, frame)
+
+        # 중앙 패널
+        pw, ph = 460, 260
+        x1 = (w - pw) // 2
+        y1 = (h - ph) // 2
+        x2, y2 = x1 + pw, y1 + ph
+
+        T.glass(frame, (x1, y1, x2, y2), radius=22, alpha=0.96)
+
+        if self.game_result == "success":
+            title = f"LEVEL {self.game_level} CLEAR!"
+            color = T.TEAL
+            buttons = [
+                ("QUIT", "exit"),
+                ("NEXT LEVEL", "next"),
+            ]
+
+        elif self.game_result == "fail":
+            title = "FAILED!"
+            color = T.DEEP_RED_BRIGHT
+            buttons = [
+                ("QUIT", "exit"),
+                ("RETRY", "retry"),
+            ]
+
+        else:
+            title = "ALL LEVELS CLEARED!"
+            color = T.TEAL
+            buttons = [
+                ("QUIT", "exit"),
+            ]
+
+        T.text_center(
+            frame, title,
+            (x1 + 20, y1 + 35, pw - 40, 55),
+            0.9, color
+        )
+
+        accuracy_text = f"Accuracy: {self.game_accuracy:.1f}%"
+
+        T.text_center(
+            frame, accuracy_text,
+            (x1 + 20, y1 + 105, pw - 40, 35),
+            0.55, T.TEXT
+        )
+
+        # 버튼 배치
+        bw, bh = 160, 48
+        gap = 20
+        total = len(buttons) * bw + (len(buttons) - 1) * gap
+        bx = (w - total) // 2
+        by = y1 + 180
+
+        for i, (label, action) in enumerate(buttons):
+            rect = (bx + i * (bw + gap), by, bw, bh)
+            hovered = _inside(rect, *self.mouse)
+
+            fill = T.SOFT_BLUE_DARK if action != "exit" else (55, 55, 55)
+
+            T.rounded_rect(
+                frame,
+                (rect[0], rect[1]),
+                (rect[0] + bw - 1, rect[1] + bh - 1),
+                10,
+                fill,
+                -1
+            )
+
+            T.rounded_rect(
+                frame,
+                (rect[0], rect[1]),
+                (rect[0] + bw - 1, rect[1] + bh - 1),
+                10,
+                T.SOFT_BLUE if hovered else T.PANEL_BORDER,
+                1
+            )
+
+            T.text_center(frame, label, rect, 0.5, T.TEXT)
+
+            self.game_button_rects.append((rect, action))
 
     # --------------------------------------------------
     # 클릭 처리
@@ -679,6 +815,20 @@ class HummingView:
             return
         x, y = self._click
         self._click = None
+
+        # 게임 결과 패널이 표시 중이면 다른 UI 클릭 차단
+        if self.game_result is not None:
+            for rect, action in self.game_button_rects:
+                if _inside(rect, x, y):
+                    if action == "next" and callable(self.on_game_next):
+                        self.on_game_next()
+                    elif action == "retry" and callable(self.on_game_retry):
+                        self.on_game_retry()
+                    elif action == "exit" and callable(self.on_game_exit):
+                        self.on_game_exit()
+                    return
+
+            return
 
         # 1) ≡ 드롭다운
         if self.menu_open:
