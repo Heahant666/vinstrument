@@ -25,6 +25,7 @@ from humming.editor import NoteEditor
 from humming.live_notes import result_from_recorded
 from humming.free_recorder import FreeRecorder
 from humming.play_insert import insert_played_note, add_chord_tones
+from humming.model import Note, HummingResult
 from input.piano_input import PianoInput
 from input.harp_input import HarpInput
 from audio.piano_player import PianoPlayer
@@ -44,6 +45,15 @@ PAGEUP_KEYS = (2162688, 65365)
 PAGEDOWN_KEYS = (2228224, 65366)
 HOME_KEYS = (2359296, 65360)
 END_KEYS = (2293760, 65367)
+
+# 게임 레벨별 정답 MIDI 음표
+GAME_LEVELS = {
+    1: [60, 62, 64, 65],                   # 도 레 미 파
+    2: [60, 62, 64, 65, 67, 69],            # 도 레 미 파 솔 라
+    3: [60, 62, 64, 65, 67, 69, 71, 72],    # 도 레 미 파 솔 라 시 도
+}
+
+GAME_NOTE_DURATION = 500
 
 
 def note_midis(note):
@@ -83,6 +93,16 @@ class VirtualInstrumentApp:
 
         self.running = True
         self.pending_instrument = None
+
+        # 게임 모드 상태
+        self.game_mode = False
+        self.pending_game = False
+        self.game_level = 1
+
+        self.game_played_notes = []
+        self.game_answered = False
+        self.game_accuracy = 0.0
+
         self.engine.message = self._mode_message(instrument)
 
     # --------------------------------------------------
@@ -122,6 +142,15 @@ class VirtualInstrumentApp:
 
     def set_instrument(self, name: str) -> None:
         """≡ 메뉴에서 악기 전환. 음 띠는 그대로 두고 소리·입력·화면만 바꾼다 (음 보정 없음)."""
+        
+        # 게임 모드에서 나가는 경우 정답 악보 초기화
+        if self.game_mode:
+            self.engine.reset()
+        
+        # 메뉴 선택 상태부터 갱신
+        self.game_mode = False
+        self.view.current_instrument = name
+
         if name == self.instrument_name:
             self.engine.message = self._mode_message(name)
             return
@@ -142,6 +171,7 @@ class VirtualInstrumentApp:
             pass
 
         self.instrument_name = name
+
         self._apply_engine_range()
         if name == "harp" and self.body_tracker is None:
             self.body_tracker = BodyTracker()
@@ -151,7 +181,6 @@ class VirtualInstrumentApp:
         self.piano.highlight_humming_note(None)
         self.harp.highlight_humming_note(None)
         self.harp.follow_humming_note(None)
-        self.view.current_instrument = name
         self.engine.message = self._mode_message(name)
 
     def on_menu(self, key: str) -> None:
@@ -159,6 +188,127 @@ class VirtualInstrumentApp:
             self.running = False
         elif key in ("piano", "harp"):
             self.pending_instrument = key
+        elif key == "game":
+            self.pending_game = True
+
+    # --------------------------------------------------
+    # 게임 관련 처리
+    # --------------------------------------------------
+    def enter_game_mode(self) -> None:
+        """기존 연주 화면을 게임 모드로 전환한다."""
+
+        # 진행 중인 녹음 정리
+        if self.recorder.is_recording:
+            self.recorder.stop()
+
+        if self.engine.state == RECORDING:
+            self.engine.toggle_record()
+
+        # 기존 재생 및 삽입 메뉴 정리
+        self.view.stop_play_insert(silent=True)
+        self.view.close_plus_menu()
+        self.engine.stop()
+
+        # 기존 음표 데이터 초기화
+        self.engine.reset()
+
+        # 게임 모드 활성화
+        self.game_mode = True
+        self.view.current_instrument = "game"
+
+        self.start_game_level(1)
+
+    def start_game_level(self, level: int) -> None:
+        """현재 레벨의 정답 음표를 기존 타임라인에 표시하고 재생한다."""
+        self.game_played_notes = []
+        self.game_answered = False
+        self.game_accuracy = 0.0
+
+        midis = GAME_LEVELS[level]
+
+        notes = [
+            Note(
+                midi=midi,
+                midi_float=float(midi),
+                start_ms=i * GAME_NOTE_DURATION,
+                duration_ms=GAME_NOTE_DURATION,
+                confidence=1.0,
+            )
+            for i, midi in enumerate(midis)
+        ]
+
+        result = HummingResult(
+            notes=notes,
+            sample_rate=self.engine.sr,
+            duration_ms=len(notes) * GAME_NOTE_DURATION,
+        )
+
+        self.game_level = level
+
+        self.engine.load_result(
+            result,
+            message=f"GAME MODE - Level {level}: Listen and play!",
+            auto_play=True,
+        )
+
+    # --------------------------------------------------
+    # 게임모드 정답 판정
+    # --------------------------------------------------
+    def check_game_answer(self):
+        target = GAME_LEVELS[self.game_level]
+        played = self.game_played_notes
+
+        correct = sum(
+            1 for i, note in enumerate(played[:len(target)])
+            if i < len(target) and note == target[i]
+        )
+
+        total = max(len(target), len(played))
+        self.game_accuracy = correct / total * 100 if total else 0
+
+        self.game_answered = True
+
+        if self.game_accuracy >= 90:
+            if self.game_level == len(GAME_LEVELS):
+                result = "complete"
+            else:
+                result = "success"
+
+            self.view.set_game_result(
+                result=result,
+                accuracy=self.game_accuracy,
+                level=self.game_level,
+                on_next=self.next_game_level,
+                on_exit=self.exit_game,
+            )
+
+        else:
+            self.view.set_game_result(
+                result="fail",
+                accuracy=self.game_accuracy,
+                level=self.game_level,
+                on_retry=self.retry_game,
+                on_exit=self.exit_game,
+            )
+
+    def next_game_level(self):
+        next_level = self.game_level + 1
+
+        self.view.set_game_result(None)
+        self.start_game_level(next_level)
+
+
+    def retry_game(self):
+        self.view.set_game_result(None)
+        self.start_game_level(1)
+
+
+    def exit_game(self):
+        # 현재 사용 중이던 악기로 복귀
+        instrument = self.instrument_name
+
+        self.view.set_game_result(None)
+        self.set_instrument(instrument)
 
     # --------------------------------------------------
     # 음표 생성
@@ -234,6 +384,18 @@ class VirtualInstrumentApp:
         for m in midis:
             self.player.play_note(m)
 
+        # 게임 모드에서는 입력 음을 정답과 비교하고 일반 녹음/삽입은 하지 않는다.
+        if self.game_mode:
+            if not self.game_answered:
+                self.game_played_notes.extend(midis)
+
+                target = GAME_LEVELS[self.game_level]
+
+                if len(self.game_played_notes) >= len(target):
+                    self.check_game_answer()
+
+            return
+
         if self.recorder.is_recording:
             for m in midis:
                 self.recorder.add(m)
@@ -258,6 +420,8 @@ class VirtualInstrumentApp:
             view.on_play_inserted(new_idx)
             engine.message = f"Inserted {engine.notes[new_idx].name} at #{new_idx + 1}"
 
+
+    
     # --------------------------------------------------
     # 마우스 · 키
     # --------------------------------------------------
@@ -377,10 +541,15 @@ class VirtualInstrumentApp:
                 self.editor.draw(frame, self.view)
                 cv2.imshow(WINDOW, frame)
 
+                if self.pending_game:
+                    self.pending_game = False
+                    self.enter_game_mode()
+
                 if self.pending_instrument:
                     name, self.pending_instrument = self.pending_instrument, None
                     self.set_instrument(name)
 
+                
                 raw_key = cv2.waitKeyEx(1)
                 if raw_key != -1:
                     self.handle_key(raw_key)
